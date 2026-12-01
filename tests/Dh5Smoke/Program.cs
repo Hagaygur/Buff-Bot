@@ -1276,6 +1276,9 @@ internal static class Program
 
         // OnLogout fires -> clears _actionMetaCache, increments epoch, reloads shared profile
         int epochBeforeLogout = (int)sessionEpochProp.GetValue(engine)!;
+        mock.CharacterId = 0UL;
+        mock.EntityName = "";
+        mock.FallbackCharacterName = "";
         await mock.RaiseLogoutAsync();
         Assert((int)sessionEpochProp.GetValue(engine)! > epochBeforeLogout, "OnLogout must increment SessionEpoch");
         Assert((int)metaCacheCountProp.GetValue(engine)! == 0, "OnLogout must clear _actionMetaCache");
