@@ -23,6 +23,8 @@ internal static class ContractSnapshot
             compatibility["buff-state." + state] = (int)state;
         foreach (var readiness in Enum.GetValues<CastReadinessKind>())
             compatibility["cast-readiness." + readiness] = (int)readiness;
+        foreach (var extendMode in Enum.GetValues<BuffExtendMode>())
+            compatibility["extend-mode." + extendMode] = (int)extendMode;
 
         var settings = new Settings();
         var engine = new BuffQueueEngine();
@@ -69,15 +71,26 @@ internal static class ContractSnapshot
             ["settings.unified-includes-prefight-default"] = settings.UnifiedHotkeyIncludesPreFightWhenArmed,
             ["settings.sound-on-essential-expire-default"] = settings.SoundOnEssentialExpire,
             ["settings.auto-learn-dids-default"] = settings.AutoLearnEffectDids,
+            ["settings.global-cooldown-floor-default"] = settings.GlobalCooldownFloorSeconds,
+            ["settings.cast-animation-delay-default"] = settings.CastAnimationDelaySeconds,
+            ["settings.cast-retry-interval-default"] = settings.CastRetryIntervalSeconds,
+            ["settings.max-retries-per-buff-default"] = settings.MaxRetriesPerBuff,
+            ["settings.respect-gcd-on-single-cast-default"] = settings.RespectGlobalCooldownOnSingleCast,
+            ["settings.stop-cast-all-on-user-action-default"] = settings.StopCastAllOnUserAction,
+            ["settings.single-button-cast-all-default"] = settings.SingleButtonCastAll,
             ["settings.max-buffs"] = Settings.MaxBuffCount,
             ["hotkey.unified-default"] = settings.CastNextUnifiedHotkey.Format(),
+            ["global-gate.progress-bar-safety-cap-seconds"] = BuffCooldownTracker.ProgressBarSafetyCapSeconds,
+            ["cast-sequence.stall-timeout-seconds"] = BuffQueueEngine.CastSequenceStallTimeoutSeconds,
             ["theme.palette-count"] = UiThemePalette.All.Length,
             ["category.essential-label"] = BuffCategory.Essential.DisplayName(),
             ["category.optional-label"] = BuffCategory.Optional.DisplayName(),
             ["category.prefight-label"] = BuffCategory.PreFight.DisplayName(),
             ["hud.pulse-duration-seconds"] = BuffQueueEngine.PulseDurationSeconds,
             ["hud.pulse-cycle-seconds"] = BuffQueueEngine.PulseCycleSeconds,
-            ["hud.primary-visible-when-missing"] = frame.Visible && frame.PrimaryTitle == "Death Ward"
+            ["hud.primary-visible-when-missing"] = frame.Visible && frame.PrimaryTitle == "Death Ward",
+            ["metamagic.extend-mask"] = (int)MetamagicHelper.MetamagicExtendMask,
+            ["metamagic.extend-default-mode"] = BuffExtendMode.Standard.ToString()
         };
 
         string fullPath = Path.GetFullPath(path);

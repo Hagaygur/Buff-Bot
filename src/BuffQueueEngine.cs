@@ -11,6 +11,7 @@ public sealed class BuffQueueEngine
     public const double PulseMinAlpha = 0.45;
     public const double PulseMaxAlpha = 0.95;
     public const double LongBuffDurationThresholdSeconds = 180.0;
+    public const double CastSequenceStallTimeoutSeconds = 10.0;
 
     private readonly Dictionary<string, BuffStateKind> _previousStates = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, double?> _pendingBaselineRemaining = new(StringComparer.OrdinalIgnoreCase);
@@ -20,8 +21,470 @@ public sealed class BuffQueueEngine
     private double _preFightArmedUntil;
     private double _essentialNewlyExpiredAt = double.NegativeInfinity;
     private BuffHudSnapshot? _lastSnapshot;
+    private BuffCooldownTracker? _lastCooldowns;
+
+    // Paced Cast All / Cast Category sequence state machine (0.5s retry-until-DH-confirms)
+    private bool _castSequenceActive;
+    private BuffCategory? _castSequenceCategory;
+    private bool _castSequenceRespectUnifiedScope;
+    private int _castSequenceCastCount;
+    private double _castSequenceStallSince = double.NegativeInfinity;
+    private string? _pendingSequenceAutoCancelMessage;
+    private string? _activeSequenceBuffId;
+    private int _activeSequenceAttemptCount;
+    private double _activeSequenceLastAttemptAt = double.NegativeInfinity;
+    private double _activeSequencePreAttemptSpellGcdExpiry;
+    private double _activeSequencePreAttemptActionGcdExpiry;
+    private bool _activeSequenceBaselinePresent;
+    private double? _activeSequenceBaselineRemaining;
+    private readonly Dictionary<string, int> _sequenceTotalAttemptsByBuffId = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _skippedBuffIds = new(StringComparer.OrdinalIgnoreCase);
+    private string? _lastSequenceNote;
 
     public BuffHudSnapshot? LastSnapshot => _lastSnapshot;
+    public bool IsCastSequenceActive => _castSequenceActive;
+    public BuffCategory? ActiveCastSequenceCategory => _castSequenceActive ? _castSequenceCategory : null;
+    public string? ActiveSequenceBuffId => _castSequenceActive ? _activeSequenceBuffId : null;
+    public int ActiveSequenceAttemptCount => _castSequenceActive ? _activeSequenceAttemptCount : 0;
+    public double ActiveSequenceLastAttemptAt => _castSequenceActive ? _activeSequenceLastAttemptAt : double.NegativeInfinity;
+    public IReadOnlyCollection<string> SkippedSequenceBuffIds => _skippedBuffIds;
+    public string? LastSequenceNote => _lastSequenceNote;
+
+    public static double ResolveEffectiveAnimationDelay(BuffDefinition? definition, Settings settings)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        if (definition is { CastAnimationOverrideSeconds: > 0.0 })
+            return Math.Clamp(definition.CastAnimationOverrideSeconds, 0.0, 6.0);
+        return Math.Clamp(settings.CastAnimationDelaySeconds, 0.0, 4.0);
+    }
+
+    public static double ResolveEffectivePendingCastGrace(BuffDefinition? definition, Settings settings)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        double anim = ResolveEffectiveAnimationDelay(definition, settings);
+        return Math.Max(settings.PendingCastGraceSeconds, anim + 0.5);
+    }
+
+    public (bool Active, string Message) StartOrToggleCastSequence(
+        BuffCategory? category,
+        double now,
+        Settings settings,
+        bool respectUnifiedScopeSettings = false)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        double t = double.IsFinite(now) ? now : 0.0;
+
+        if (_castSequenceActive && _castSequenceCategory == category)
+        {
+            CancelCastSequence("Cancelled");
+            return (false, "Cast sequence cancelled.");
+        }
+
+        if (!settings.PluginEnabled)
+        {
+            CancelCastSequence("Paused");
+            return (false, "Buff Bot is paused.");
+        }
+
+        if (_lastSnapshot is { SuppressActive: true } suppressed)
+        {
+            CancelCastSequence(suppressed.SuppressReason);
+            return (false, $"Cannot start Cast All ({suppressed.SuppressReason}).");
+        }
+
+        if (category == BuffCategory.PreFight)
+        {
+            ArmPreFight(t, settings.PreFightWindowSeconds);
+        }
+
+        _castSequenceActive = true;
+        _castSequenceCategory = category;
+        _castSequenceRespectUnifiedScope = category is null && respectUnifiedScopeSettings;
+        _castSequenceCastCount = 0;
+        _castSequenceStallSince = double.NegativeInfinity;
+        _pendingSequenceAutoCancelMessage = null;
+        ClearActiveSequenceTarget();
+        _sequenceTotalAttemptsByBuffId.Clear();
+        _skippedBuffIds.Clear();
+        _lastSequenceNote = null;
+
+        string scope = FormatScopeLabel(category);
+        return (true, $"Cast {scope} started.");
+    }
+
+    public bool CancelCastSequence(string reason = "Cancelled")
+    {
+        if (!_castSequenceActive)
+            return false;
+
+        _castSequenceActive = false;
+        _castSequenceCategory = null;
+        _castSequenceRespectUnifiedScope = false;
+        _castSequenceCastCount = 0;
+        _castSequenceStallSince = double.NegativeInfinity;
+        _pendingSequenceAutoCancelMessage = null;
+        ClearActiveSequenceTarget();
+        _sequenceTotalAttemptsByBuffId.Clear();
+        _skippedBuffIds.Clear();
+        _lastSequenceNote = reason;
+        return true;
+    }
+
+    public void RecordSequenceAttemptDispatched(string buffId, double now, BuffCooldownTracker? cooldowns = null)
+    {
+        if (!_castSequenceActive || string.IsNullOrWhiteSpace(buffId) || !double.IsFinite(now))
+            return;
+
+        bool isNewTarget = !string.Equals(_activeSequenceBuffId, buffId, StringComparison.OrdinalIgnoreCase);
+        _activeSequenceBuffId = buffId;
+        _activeSequenceLastAttemptAt = now;
+        _castSequenceStallSince = double.NegativeInfinity;
+
+        int nextTotal = _sequenceTotalAttemptsByBuffId.TryGetValue(buffId, out int existing) ? existing + 1 : 1;
+        _sequenceTotalAttemptsByBuffId[buffId] = nextTotal;
+        _activeSequenceAttemptCount = nextTotal;
+
+        _activeSequencePreAttemptSpellGcdExpiry = cooldowns?.LastServerSpellGcdExpiry ?? 0.0;
+        _activeSequencePreAttemptActionGcdExpiry = cooldowns?.LastServerActionGcdExpiry ?? 0.0;
+
+        if (isNewTarget)
+        {
+            _activeSequenceBaselinePresent = _lastMatchedPresent.Contains(buffId);
+            _activeSequenceBaselineRemaining = _activeSequenceBaselinePresent && _lastMatchedRemaining.TryGetValue(buffId, out double rem)
+                ? rem
+                : null;
+        }
+    }
+
+    public bool ConfirmSequenceAttemptClicked(
+        string buffId,
+        double now,
+        Settings settings,
+        BuffCooldownTracker? cooldowns = null,
+        BuffDefinition? definition = null,
+        ResolvedBuffActionMeta? meta = null,
+        bool alreadyLanded = false)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        if (!_castSequenceActive
+            || string.IsNullOrWhiteSpace(buffId)
+            || string.IsNullOrWhiteSpace(_activeSequenceBuffId)
+            || !string.Equals(_activeSequenceBuffId, buffId, StringComparison.OrdinalIgnoreCase)
+            || !double.IsFinite(now))
+        {
+            return false;
+        }
+
+        double attemptStartedAt = _activeSequenceLastAttemptAt;
+        ClearActiveSequenceTarget();
+
+        if (alreadyLanded)
+        {
+            double effectiveAnim = ResolveEffectiveAnimationDelay(definition, settings);
+            double castStartMono = double.IsFinite(attemptStartedAt) ? Math.Min(now, attemptStartedAt) : now;
+            if (effectiveAnim > 0.0 || settings.GlobalCooldownFloorSeconds > 0.0)
+                cooldowns?.RecordGlobalCastStarted(castStartMono, effectiveAnim, settings.GlobalCooldownFloorSeconds);
+            _castSequenceCastCount++;
+            _castSequenceStallSince = double.NegativeInfinity;
+            return true;
+        }
+
+        double effectiveGrace = ResolveEffectivePendingCastGrace(definition, settings);
+        RecordCastDispatched(
+            buffId,
+            now,
+            effectiveGrace,
+            cooldowns,
+            definition,
+            meta,
+            settings.CastAnimationDelaySeconds,
+            settings.GlobalCooldownFloorSeconds);
+        return true;
+    }
+
+    public bool ConfirmActiveSequenceAttempt(
+        double now,
+        Settings settings,
+        BuffCooldownTracker? cooldowns = null,
+        IReadOnlyList<BuffDefinition>? buffs = null,
+        IReadOnlyDictionary<string, ResolvedBuffActionMeta>? actionMetadata = null)
+    {
+        if (!_castSequenceActive || string.IsNullOrWhiteSpace(_activeSequenceBuffId))
+            return false;
+
+        string targetId = _activeSequenceBuffId;
+        BuffDefinition? def = null;
+        if (buffs is not null)
+        {
+            for (int i = 0; i < buffs.Count; i++)
+            {
+                if (buffs[i] is not null && string.Equals(buffs[i].Id, targetId, StringComparison.OrdinalIgnoreCase))
+                {
+                    def = buffs[i].Normalize();
+                    break;
+                }
+            }
+        }
+
+        ResolvedBuffActionMeta? meta = null;
+        actionMetadata?.TryGetValue(targetId, out meta);
+        return ConfirmSequenceAttemptClicked(targetId, now, settings, cooldowns, def, meta, alreadyLanded: false);
+    }
+
+    private void ClearActiveSequenceTarget()
+    {
+        _activeSequenceBuffId = null;
+        _activeSequenceAttemptCount = 0;
+        _activeSequenceLastAttemptAt = double.NegativeInfinity;
+        _activeSequencePreAttemptSpellGcdExpiry = 0.0;
+        _activeSequencePreAttemptActionGcdExpiry = 0.0;
+        _activeSequenceBaselinePresent = false;
+        _activeSequenceBaselineRemaining = null;
+    }
+
+    public bool TryStepCastSequence(
+        Settings settings,
+        double now,
+        out QueuedBuffItem? nextToCast,
+        out string? completionMessage)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        nextToCast = null;
+        completionMessage = null;
+
+        if (_pendingSequenceAutoCancelMessage is not null)
+        {
+            completionMessage = _pendingSequenceAutoCancelMessage;
+            _pendingSequenceAutoCancelMessage = null;
+            return false;
+        }
+
+        if (!_castSequenceActive)
+            return false;
+
+        double t = double.IsFinite(now) ? now : 0.0;
+
+        if (!settings.PluginEnabled)
+        {
+            CancelCastSequence("Paused");
+            completionMessage = "Cast All stopped (Paused).";
+            return false;
+        }
+
+        if (_lastSnapshot is null)
+            return false;
+
+        if (_lastSnapshot.SuppressActive)
+        {
+            string reason = string.IsNullOrWhiteSpace(_lastSnapshot.SuppressReason) ? "Suppressed" : _lastSnapshot.SuppressReason;
+            CancelCastSequence(reason);
+            completionMessage = $"Cast All stopped ({reason}).";
+            return false;
+        }
+
+        if (_castSequenceCategory == BuffCategory.PreFight && !_lastSnapshot.PreFightArmed)
+        {
+            CancelCastSequence("Pre-Fight ended");
+            completionMessage = "Cast Pre-Fight stopped (Pre-Fight window ended).";
+            return false;
+        }
+
+        double retryInterval = double.IsFinite(settings.CastRetryIntervalSeconds)
+            ? Math.Clamp(settings.CastRetryIntervalSeconds, 0.25, 2.0)
+            : Settings.DefaultCastRetryIntervalSeconds;
+        int maxRetries = Math.Clamp(settings.MaxRetriesPerBuff, 2, 30);
+
+        // Complete immediately if every unskipped buff in scope is already Active/Snoozed (no need to wait on post-cast GCD when 0 buffs remain).
+        bool anyRemainingInScope = false;
+        for (int i = 0; i < _lastSnapshot.Queue.Length; i++)
+        {
+            var qDef = _lastSnapshot.Queue[i].Status.Definition;
+            if (MatchesCastSequenceFilter(qDef.Category, _castSequenceCategory, _lastSnapshot.PreFightArmed, _castSequenceRespectUnifiedScope, settings)
+                && !_skippedBuffIds.Contains(qDef.Id))
+            {
+                anyRemainingInScope = true;
+                break;
+            }
+        }
+
+        if (!anyRemainingInScope)
+        {
+            int castCount = _castSequenceCastCount;
+            int skippedCount = _skippedBuffIds.Count;
+            BuffCategory? completedCategory = _castSequenceCategory;
+            string scopeName = FormatScopeLabel(completedCategory);
+            string? note = _lastSequenceNote;
+            CancelCastSequence("Complete");
+            if (skippedCount > 0 && castCount > 0)
+                completionMessage = string.Create(CultureInfo.InvariantCulture, $"Cast {scopeName} complete ({castCount} cast, {skippedCount} skipped).");
+            else if (skippedCount > 0)
+                completionMessage = note ?? string.Create(CultureInfo.InvariantCulture, $"Cast {scopeName} complete ({skippedCount} skipped).");
+            else if (castCount > 0)
+                completionMessage = string.Create(CultureInfo.InvariantCulture, $"Cast {scopeName} complete ({castCount} cast).");
+            else
+                completionMessage = completedCategory is null
+                    ? "All buffs active."
+                    : $"All {scopeName.ToLowerInvariant()} buffs active.";
+            return false;
+        }
+
+        // Wait if known server GCD, casting/effect stage, progress bar, or post-confirm animation gate is active.
+        if (_lastCooldowns is not null)
+        {
+            var gate = _lastCooldowns.EvaluateGlobalCastGate(t);
+            if (!gate.CanCastNow)
+                return false;
+        }
+
+        // If we are actively retrying Buff X awaiting DH confirmation, keep holding Buff X until confirmed or capped.
+        if (!string.IsNullOrWhiteSpace(_activeSequenceBuffId))
+        {
+            QueuedBuffItem? heldItem = FindQueuedItemById(_lastSnapshot.Queue, _activeSequenceBuffId, _castSequenceCategory, _lastSnapshot.PreFightArmed, _castSequenceRespectUnifiedScope, settings);
+            if (heldItem is null)
+            {
+                ClearActiveSequenceTarget();
+            }
+            else if (heldItem.IsActionableNow && heldItem.Status.Readiness == CastReadinessKind.Ready)
+            {
+                _castSequenceStallSince = double.NegativeInfinity;
+                double elapsed = t - _activeSequenceLastAttemptAt;
+                if (elapsed < retryInterval)
+                    return false;
+
+                int totalAttempts = _sequenceTotalAttemptsByBuffId.TryGetValue(heldItem.Status.Definition.Id, out int cnt) ? cnt : _activeSequenceAttemptCount;
+                if (totalAttempts >= maxRetries)
+                {
+                    _skippedBuffIds.Add(heldItem.Status.Definition.Id);
+                    _lastSequenceNote = string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Skipped {heldItem.Status.Definition.DisplayName} (unconfirmed after {maxRetries} tries)");
+                    ClearActiveSequenceTarget();
+                }
+                else
+                {
+                    nextToCast = heldItem;
+                    return true;
+                }
+            }
+            else
+            {
+                // Held buff became PendingCast, OnCooldown, NoCharges, LowSP, etc.
+                ClearActiveSequenceTarget();
+            }
+        }
+
+        int totalInScope = 0;
+        int pendingInScope = 0;
+        QueuedBuffItem? firstReady = null;
+        QueuedBuffItem? firstBlocked = null;
+
+        for (int i = 0; i < _lastSnapshot.Queue.Length; i++)
+        {
+            var item = _lastSnapshot.Queue[i];
+            if (!MatchesCastSequenceFilter(item.Status.Definition.Category, _castSequenceCategory, _lastSnapshot.PreFightArmed, _castSequenceRespectUnifiedScope, settings))
+                continue;
+            if (_skippedBuffIds.Contains(item.Status.Definition.Id))
+                continue;
+
+            if (item.Status.Readiness == CastReadinessKind.PendingCast || item.Status.State == BuffStateKind.PendingCast)
+            {
+                totalInScope++;
+                pendingInScope++;
+                continue;
+            }
+
+            if (item.IsActionableNow && item.Status.Readiness == CastReadinessKind.Ready)
+            {
+                int prevAttempts = _sequenceTotalAttemptsByBuffId.TryGetValue(item.Status.Definition.Id, out int a) ? a : 0;
+                if (prevAttempts >= maxRetries)
+                {
+                    _skippedBuffIds.Add(item.Status.Definition.Id);
+                    _lastSequenceNote = string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Skipped {item.Status.Definition.DisplayName} (unconfirmed after {maxRetries} tries)");
+                    continue;
+                }
+
+                totalInScope++;
+                firstReady ??= item;
+                continue;
+            }
+
+            totalInScope++;
+            firstBlocked ??= item;
+        }
+
+        if (totalInScope == 0)
+        {
+            int castCount = _castSequenceCastCount;
+            int skippedCount = _skippedBuffIds.Count;
+            BuffCategory? completedCategory = _castSequenceCategory;
+            string scopeName = FormatScopeLabel(completedCategory);
+            string? note = _lastSequenceNote;
+            CancelCastSequence("Complete");
+            if (skippedCount > 0 && castCount > 0)
+                completionMessage = string.Create(CultureInfo.InvariantCulture, $"Cast {scopeName} complete ({castCount} cast, {skippedCount} skipped).");
+            else if (skippedCount > 0)
+                completionMessage = note ?? string.Create(CultureInfo.InvariantCulture, $"Cast {scopeName} complete ({skippedCount} skipped).");
+            else if (castCount > 0)
+                completionMessage = string.Create(CultureInfo.InvariantCulture, $"Cast {scopeName} complete ({castCount} cast).");
+            else
+                completionMessage = completedCategory is null
+                    ? "All buffs active."
+                    : $"All {scopeName.ToLowerInvariant()} buffs active.";
+            return false;
+        }
+
+        if (firstReady is not null)
+        {
+            _castSequenceStallSince = double.NegativeInfinity;
+            nextToCast = firstReady;
+            return true;
+        }
+
+        if (pendingInScope > 0)
+        {
+            _castSequenceStallSince = double.NegativeInfinity;
+            return false;
+        }
+
+        if (!double.IsFinite(_castSequenceStallSince))
+            _castSequenceStallSince = t;
+
+        if ((t - _castSequenceStallSince) >= CastSequenceStallTimeoutSeconds)
+        {
+            int castCount = _castSequenceCastCount;
+            string blockReason = firstBlocked?.ReasonText ?? "Blocked";
+            string scopeName = FormatScopeLabel(_castSequenceCategory);
+            CancelCastSequence("Stalled");
+            completionMessage = castCount > 0
+                ? string.Create(CultureInfo.InvariantCulture, $"Cast {scopeName} stopped after {castCount} cast ({blockReason}).")
+                : $"Cast {scopeName} stopped ({blockReason}).";
+            return false;
+        }
+
+        return false;
+    }
+
+    private static QueuedBuffItem? FindQueuedItemById(
+        QueuedBuffItem[] queue,
+        string buffId,
+        BuffCategory? filter,
+        bool preFightArmed,
+        bool respectUnifiedScope,
+        Settings settings)
+    {
+        for (int i = 0; i < queue.Length; i++)
+        {
+            var item = queue[i];
+            if (string.Equals(item.Status.Definition.Id, buffId, StringComparison.OrdinalIgnoreCase)
+                && MatchesCastSequenceFilter(item.Status.Definition.Category, filter, preFightArmed, respectUnifiedScope, settings))
+            {
+                return item;
+            }
+        }
+        return null;
+    }
 
     public void ArmPreFight(double now, double windowSeconds)
     {
@@ -45,12 +508,35 @@ public sealed class BuffQueueEngine
         double graceSeconds,
         BuffCooldownTracker? cooldowns = null,
         BuffDefinition? definition = null,
-        ResolvedBuffActionMeta? meta = null)
+        ResolvedBuffActionMeta? meta = null,
+        double animationDelaySeconds = 0.0,
+        double gcdFloorSeconds = 0.0)
     {
         if (string.IsNullOrWhiteSpace(buffId) || !double.IsFinite(now))
             return;
 
-        cooldowns?.RecordPendingCast(buffId, now, graceSeconds);
+        double effectiveAnim = definition is { CastAnimationOverrideSeconds: > 0.0 }
+            ? Math.Clamp(definition.CastAnimationOverrideSeconds, 0.0, 6.0)
+            : (double.IsFinite(animationDelaySeconds) && animationDelaySeconds > 0.0
+                ? Math.Clamp(animationDelaySeconds, 0.0, 6.0)
+                : 0.0);
+
+        double effectiveGrace = effectiveAnim > 0.0
+            ? Math.Max(graceSeconds, effectiveAnim + 0.5)
+            : graceSeconds;
+
+        cooldowns?.RecordPendingCast(buffId, now, effectiveGrace);
+
+        if (effectiveAnim > 0.0 || (double.IsFinite(gcdFloorSeconds) && gcdFloorSeconds > 0.0))
+        {
+            cooldowns?.RecordGlobalCastStarted(now, effectiveAnim, gcdFloorSeconds);
+        }
+
+        if (_castSequenceActive)
+        {
+            _castSequenceCastCount++;
+            _castSequenceStallSince = double.NegativeInfinity;
+        }
 
         if (_lastMatchedPresent.Contains(buffId))
             _pendingBaselineRemaining[buffId] = _lastMatchedRemaining.TryGetValue(buffId, out double rem) ? rem : null;
@@ -83,6 +569,9 @@ public sealed class BuffQueueEngine
         _preFightArmedUntil = 0.0;
         _essentialNewlyExpiredAt = double.NegativeInfinity;
         _lastSnapshot = null;
+        _lastCooldowns = null;
+        CancelCastSequence("Reset");
+        _pendingSequenceAutoCancelMessage = null;
     }
 
     public BuffHudSnapshot Evaluate(
@@ -94,11 +583,13 @@ public sealed class BuffQueueEngine
         bool isDead,
         double monotonicNow,
         IReadOnlyDictionary<string, ResolvedBuffActionMeta>? actionMetadata = null,
-        int? currentSelfSp = null)
+        int? currentSelfSp = null,
+        bool characterHasExtend = false)
     {
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(cooldowns);
 
+        _lastCooldowns = cooldowns;
         double now = double.IsFinite(monotonicNow) ? monotonicNow : 0.0;
 
         bool suppressActive = false;
@@ -123,6 +614,17 @@ public sealed class BuffQueueEngine
         bool preFightArmed = preFightRem > 0.0;
         if (!preFightArmed && _preFightArmedUntil > 0.0)
             _preFightArmedUntil = 0.0;
+
+        if (_castSequenceActive && suppressActive)
+        {
+            CancelCastSequence(suppressReason);
+            _pendingSequenceAutoCancelMessage = $"Cast All stopped ({suppressReason}).";
+        }
+        else if (_castSequenceActive && _castSequenceCategory == BuffCategory.PreFight && !preFightArmed)
+        {
+            CancelCastSequence("Pre-Fight ended");
+            _pendingSequenceAutoCancelMessage = "Cast Pre-Fight stopped (Pre-Fight window ended).";
+        }
 
         var statuses = new List<BuffRuntimeStatus>(buffs?.Count ?? 0);
         var queueCandidates = new List<(BuffRuntimeStatus Status, int ListOrder)>(buffs?.Count ?? 0);
@@ -165,6 +667,37 @@ public sealed class BuffQueueEngine
                     _lastMatchedPresent.Add(def.Id);
                     if (remSeconds.HasValue)
                         _lastMatchedRemaining[def.Id] = remSeconds.Value;
+                }
+
+                // Auto-confirm active CastSequence retry target if DH/server state confirms acceptance:
+                // (a) buff landed/refreshed, (b) server casting/progress bar active, (c) server GCD jumped,
+                // or (d) buff's personal cooldown timer became active (> 0.05s).
+                if (_castSequenceActive
+                    && !suppressActive
+                    && !string.IsNullOrWhiteSpace(_activeSequenceBuffId)
+                    && string.Equals(_activeSequenceBuffId, def.Id, StringComparison.OrdinalIgnoreCase))
+                {
+                    bool landedNow = HasSequenceAttemptLanded(hasMatch, isPermanent, remSeconds);
+                    if (landedNow)
+                    {
+                        ConfirmSequenceAttemptClicked(def.Id, now, settings, cooldowns, def, meta, alreadyLanded: true);
+                    }
+                    else
+                    {
+                        bool serverConfirmed = cooldowns.IsActivelyCasting(now)
+                            || cooldowns.HasActiveServerGcdJump(_activeSequencePreAttemptSpellGcdExpiry, _activeSequencePreAttemptActionGcdExpiry, now);
+                        if (!serverConfirmed)
+                        {
+                            cooldowns.EvaluateReadiness(def, meta, currentSelfSp, now, out double probeCdRem, out _, out _, out _);
+                            if (probeCdRem > BuffCooldownTracker.ServerCooldownEpsilonSeconds)
+                                serverConfirmed = true;
+                        }
+
+                        if (serverConfirmed)
+                        {
+                            ConfirmSequenceAttemptClicked(def.Id, now, settings, cooldowns, def, meta, alreadyLanded: false);
+                        }
+                    }
                 }
 
                 // Clear PendingCast immediately if the buff just landed or refreshed.
@@ -246,7 +779,8 @@ public sealed class BuffQueueEngine
                     chargesRem,
                     snoozeRem,
                     pendingRem,
-                    matchedName);
+                    matchedName,
+                    isPaused);
 
                 statuses.Add(status);
                 nextStates[def.Id] = state;
@@ -323,11 +857,65 @@ public sealed class BuffQueueEngine
             }
         }
 
+        var globalGate = cooldowns.EvaluateGlobalCastGate(now);
+        double globalCooldownRem = cooldowns.GetGlobalCooldownRemaining(now);
+        bool isActivelyCasting = cooldowns.IsActivelyCasting(now);
+
+        CastSequenceState? castSequenceState = null;
+        if (_castSequenceActive)
+        {
+            int remainingInScope = 0;
+            for (int i = 0; i < queue.Length; i++)
+            {
+                var qDef = queue[i].Status.Definition;
+                if (MatchesCastSequenceFilter(qDef.Category, _castSequenceCategory, preFightArmed, _castSequenceRespectUnifiedScope, settings)
+                    && !_skippedBuffIds.Contains(qDef.Id))
+                {
+                    remainingInScope++;
+                }
+            }
+
+            int totalPlanned = Math.Max(1, _castSequenceCastCount + remainingInScope);
+            string seqStatus;
+            if (!globalGate.CanCastNow)
+            {
+                seqStatus = string.Create(CultureInfo.InvariantCulture, $"Casting {_castSequenceCastCount}/{totalPlanned} • {globalGate.Reason}");
+            }
+            else if (!string.IsNullOrWhiteSpace(_activeSequenceBuffId) && _activeSequenceAttemptCount > 0)
+            {
+                int maxRetries = Math.Clamp(settings.MaxRetriesPerBuff, 2, 30);
+                seqStatus = string.Create(CultureInfo.InvariantCulture, $"Casting {_castSequenceCastCount}/{totalPlanned} • Try {_activeSequenceAttemptCount}/{maxRetries}");
+            }
+            else if (remainingInScope > 0)
+            {
+                seqStatus = string.Create(CultureInfo.InvariantCulture, $"Casting {_castSequenceCastCount}/{totalPlanned} • {FormatScopeLabel(_castSequenceCategory)}");
+            }
+            else
+            {
+                seqStatus = string.Create(CultureInfo.InvariantCulture, $"Casting {_castSequenceCastCount}/{totalPlanned}");
+            }
+
+            double nextWait = !globalGate.CanCastNow
+                ? globalGate.WaitSeconds
+                : (!string.IsNullOrWhiteSpace(_activeSequenceBuffId) && double.IsFinite(_activeSequenceLastAttemptAt)
+                    ? Math.Max(0.0, (_activeSequenceLastAttemptAt + Math.Clamp(settings.CastRetryIntervalSeconds, 0.25, 2.0)) - now)
+                    : 0.0);
+
+            castSequenceState = new CastSequenceState(
+                Active: true,
+                CategoryFilter: _castSequenceCategory,
+                CastCount: _castSequenceCastCount,
+                RemainingCount: remainingInScope,
+                StatusText: seqStatus,
+                NextCastWaitSeconds: nextWait);
+        }
+
         int hudQueueCount = essentialMissing + preFightMissing + (settings.ShowOptionalOnHud ? optionalMissing : 0);
         bool visible = settings.PluginEnabled
             && settings.HudEnabled
             && !suppressActive
-            && (!settings.AutoHideWhenAllActive || hudQueueCount > 0);
+            && totalEnabled > 0
+            && (!settings.AutoHideWhenAllActive || hudQueueCount > 0 || _castSequenceActive);
 
         string statusLine = BuildStatusLine(
             suppressActive,
@@ -357,7 +945,11 @@ public sealed class BuffQueueEngine
             _essentialNewlyExpiredAt,
             shouldPulse,
             pulseAlpha,
-            statusLine);
+            statusLine,
+            globalCooldownRem,
+            isActivelyCasting,
+            castSequenceState,
+            characterHasExtend);
 
         _lastSnapshot = snapshot;
         return snapshot;
@@ -382,6 +974,13 @@ public sealed class BuffQueueEngine
 
         if (categoryFilter == BuffCategory.PreFight && !snapshot.PreFightArmed)
             return new CastSelectionResult(null, "Pre-fight window not armed");
+
+        if (settings.RespectGlobalCooldownOnSingleCast && _lastCooldowns is not null)
+        {
+            var gate = _lastCooldowns.EvaluateGlobalCastGate(now);
+            if (!gate.CanCastNow)
+                return new CastSelectionResult(null, $"Waiting on {gate.Reason}");
+        }
 
         QueuedBuffItem? firstBlocked = null;
         for (int i = 0; i < snapshot.Queue.Length; i++)
@@ -410,6 +1009,20 @@ public sealed class BuffQueueEngine
         };
     }
 
+    private bool HasSequenceAttemptLanded(bool hasMatch, bool isPermanent, double? remainingSeconds)
+    {
+        if (!hasMatch)
+            return false;
+
+        if (!_activeSequenceBaselinePresent || _activeSequenceBaselineRemaining is null)
+            return isPermanent || (remainingSeconds is double r && r > 0.0);
+
+        if (isPermanent)
+            return true;
+
+        return remainingSeconds is double cur && cur > _activeSequenceBaselineRemaining.Value + 0.75;
+    }
+
     private bool HasBuffLanded(string buffId, bool hasMatch, bool isPermanent, double? remainingSeconds)
     {
         if (!hasMatch)
@@ -427,8 +1040,11 @@ public sealed class BuffQueueEngine
         return remainingSeconds is double cur && cur > baseline.Value + 0.75;
     }
 
-    private static double ResolveEarlyRefreshSeconds(BuffDefinition def, double? durationSeconds, Settings settings)
+    public static double ResolveEarlyRefreshSeconds(BuffDefinition def, double? durationSeconds, Settings settings)
     {
+        ArgumentNullException.ThrowIfNull(def);
+        ArgumentNullException.ThrowIfNull(settings);
+
         if (def.EarlyRefreshSeconds > 0.0)
             return def.EarlyRefreshSeconds;
 
@@ -479,6 +1095,28 @@ public sealed class BuffQueueEngine
         }
 
         return a.ListOrder.CompareTo(b.ListOrder);
+    }
+
+    private static bool MatchesCastSequenceFilter(
+        BuffCategory category,
+        BuffCategory? filter,
+        bool preFightArmed,
+        bool respectUnifiedScope,
+        Settings settings)
+    {
+        if (filter.HasValue)
+            return category == filter.Value;
+
+        if (respectUnifiedScope)
+            return MatchesCategoryFilter(category, null, preFightArmed, settings);
+
+        return category switch
+        {
+            BuffCategory.Essential => true,
+            BuffCategory.Optional => true,
+            BuffCategory.PreFight => preFightArmed,
+            _ => false
+        };
     }
 
     private static bool MatchesCategoryFilter(
@@ -538,4 +1176,12 @@ public sealed class BuffQueueEngine
 
         return string.Create(CultureInfo.InvariantCulture, $"Core {essentialMissing} | Opt {optionalMissing}");
     }
+
+    private static string FormatScopeLabel(BuffCategory? category) => category switch
+    {
+        BuffCategory.Essential => "Core",
+        BuffCategory.Optional => "Secondary",
+        BuffCategory.PreFight => "Pre-Fight",
+        _ => "All"
+    };
 }

@@ -46,6 +46,14 @@ internal static class Program
     private const uint FeatActivationCounterNamePropertyId = 0x10002253u;
     private const uint GrantedFeatArrayPropertyId = 0x10001510u;
     private const uint GrantedFeatPropertyId = 0x10001516u;
+    private const uint SpellGlobalCooldownTimerPropId = 0x10001DCEu;
+    private const uint ActionGlobalCooldownTimerPropId = 0x10001DCFu;
+    private const uint SpellCastStagePropId = 0x10000B7Bu;
+    private const uint ActionCurrentEffectStagePropId = 0x10001A79u;
+    private const uint FeatMetamagicExtendPropId = 0x1000203Du;
+    private const uint SpellMetamagicFlagsPropId = 0x1000204Cu;
+    private const uint FeatMetamagicFlagsPropId = 0x1000204Du;
+    private const uint ExtendSpellFeatDid = 0x70002EDEu;
 
     private static int _passedCount;
 
@@ -795,6 +803,7 @@ internal static class Program
         Type settingsType = pluginAsm.GetType("VoK.BuffBot.Settings")!;
         Type buffDefType = pluginAsm.GetType("VoK.BuffBot.BuffDefinition")!;
         Type buffCatType = pluginAsm.GetType("VoK.BuffBot.BuffCategory")!;
+        Type buffExtendType = pluginAsm.GetType("VoK.BuffBot.BuffExtendMode")!;
         MethodInfo tickOnce = engineType.GetMethod("TickOnceAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
         MethodInfo evalNow = engineType.GetMethod("EvaluateNow", BindingFlags.Instance | BindingFlags.NonPublic)!;
         MethodInfo readSettings = engineType.GetMethod("ReadSettingsSnapshot", BindingFlags.Instance | BindingFlags.NonPublic)!;
@@ -892,10 +901,11 @@ internal static class Program
         mock.HotbarSlots.Add(new MockHotbarSlot { Bar = 0, Slot = 1, ShortcutType = 1, ReferenceDid = displacementActionDid });
         mock.HotbarSlots.Add(new MockHotbarSlot { Bar = 0, Slot = 2, ShortcutType = 18, ReferenceDid = 0x99990001u, ItemIid = 0 }); // Weapon set (excluded!)
 
-        object MakeBuff(string id, string name, int cat, int bar, int slot, uint actionDid, int[]? effDids = null)
+        object MakeBuff(string id, string name, int cat, int bar, int slot, uint actionDid, int[]? effDids = null, int extendMode = 0)
         {
             object catEnum = Enum.ToObject(buffCatType, cat);
-            return Activator.CreateInstance(buffDefType, [id, name, catEnum, bar, slot, actionDid, effDids, 0.0, 0.0, true])!;
+            object extEnum = Enum.ToObject(buffExtendType, extendMode);
+            return Activator.CreateInstance(buffDefType, [id, name, catEnum, bar, slot, actionDid, effDids, 0.0, 0.0, true, 0.0, extEnum])!;
         }
 
         // First tick loads Ori's profile; then save buffs onto Ori's profile
@@ -924,10 +934,15 @@ internal static class Program
         uint[] hydrated = mock.HydrationHistory[0];
         Assert(hydrated.Contains(DeathLifeStatePropertyId), "Wave 2 must hydrate 0x10000E0C (Death_LifeState)");
         Assert(hydrated.Contains(DeathSoulStoneIdPropertyId), "Wave 2 must hydrate 0x10001868 (Death_SoulStoneId)");
+        Assert(hydrated.Contains(SpellGlobalCooldownTimerPropId), "Wave 2 must hydrate 0x10001DCE (Spell GCD)");
+        Assert(hydrated.Contains(ActionGlobalCooldownTimerPropId), "Wave 2 must hydrate 0x10001DCF (Action GCD)");
+        Assert(hydrated.Contains(SpellCastStagePropId), "Wave 2 must hydrate 0x10000B7B (Spell_CastStage)");
+        Assert(hydrated.Contains(ActionCurrentEffectStagePropId), "Wave 2 must hydrate 0x10001A79 (Action_CurrentEffectStage)");
+        Assert(hydrated.Contains(FeatMetamagicExtendPropId), "Wave 2 must hydrate 0x1000203D (Feat_Metamagic_Extend)");
         Assert(hydrated.Contains(timerPropDeathWard), "Wave 2 must hydrate configured buff cooldown timer 0x10001DCA ref");
         Assert(hydrated.Contains(chargePropDisplacement), "Wave 2 must hydrate configured buff charge counter 0x10002253 ref");
         Assert(mock.CharacterNameAsyncCalls >= 1, "Wave 2 must launch GetCurrentCharacterNameAsync when entity.Name is blank");
-        Pass("Batched 2-Wave async scan: Wave 1 concurrency barrier + Wave 2 single UpdateProperties (LifeState, SoulStone, 0x10001DCA, 0x10002253)");
+        Pass("Batched 2-Wave async scan: Wave 1 concurrency barrier + Wave 2 single UpdateProperties (LifeState, SoulStone, 0x10001DCE/F, 0x10000B7B, 0x10001A79, 0x10001DCA, 0x10002253)");
 
         // --- F. Simultaneous Multi-Buff Expiry Queue, Hotbar Null-Target Retry, 2.2s Grace Advance & Interrupt Re-Queue ---
         object snap1 = getHud.Invoke(engine, null)!;
@@ -953,14 +968,22 @@ internal static class Program
         object primaryAfter1 = snapAfter1.GetType().GetProperty("PrimaryItem")!.GetValue(snapAfter1)!;
         Assert(GetQueueItemBuffId(primaryAfter1) == "displacement", "2.2s pending-cast grace must advance primary from #1 to #2 (Displacement)");
 
-        // Second press casts #2 (Displacement)
+        // Immediate single-tap Cast #2 is blocked by RespectGlobalCooldownOnSingleCast (1.25s anim / 1.0s GCD)!
+        object castBlockedGcd = castNext.Invoke(engine, [null, false])!;
+        Assert(!(bool)castBlockedGcd.GetType().GetField("Item1")!.GetValue(castBlockedGcd)!,
+            "Immediate single-tap Cast #2 must wait on GCD/animation when RespectGlobalCooldownOnSingleCast=true");
+        string blockedMsg = (string)castBlockedGcd.GetType().GetField("Item2")!.GetValue(castBlockedGcd)!;
+        Assert(blockedMsg.StartsWith("Waiting on ", StringComparison.Ordinal), $"Expected 'Waiting on ...', got '{blockedMsg}'");
+
+        // Advance clock to +1.4s (past 1.25s anim & 1.0s GCD, still inside 2.2s PendingCast grace!) -> Cast #2 succeeds!
+        clockOffsetProp.SetValue(engine, 1.4);
         object castRes2 = castNext.Invoke(engine, [null, false])!;
-        Assert((bool)castRes2.GetType().GetField("Item1")!.GetValue(castRes2)!, "Cast #2 (Displacement) must succeed");
+        Assert((bool)castRes2.GetType().GetField("Item1")!.GetValue(castRes2)!, "Cast #2 (Displacement) must succeed once animation/GCD clears");
         Assert(mock.HotbarInvokes.Last() == (0u, 1u, mock.CharacterId), "Cast #2 must invoke Bar 1 Slot 2");
 
-        // Interrupt simulation (Bug #5): advance clock just past 2.2s grace (2.5s < 12.0s speculative KnownCooldownSeconds)
+        // Interrupt simulation (Bug #5): advance clock just past 2.2s grace (2.8s < 12.0s speculative KnownCooldownSeconds)
         // without Death Ward landing -> speculative CD clears and Death Ward immediately re-queues as Missing & Ready!
-        clockOffsetProp.SetValue(engine, 2.5);
+        clockOffsetProp.SetValue(engine, 2.8);
         evalNow.Invoke(engine, null);
         object snapAfterInterrupt = getHud.Invoke(engine, null)!;
         object primaryAfterInterrupt = snapAfterInterrupt.GetType().GetProperty("PrimaryItem")!.GetValue(snapAfterInterrupt)!;
@@ -970,6 +993,8 @@ internal static class Program
         Pass("Simultaneous multi-buff queue, InvokeHotbar null-target retry, 2.2s grace advance #1->#2, and interrupt re-queue (speculative CD cleared)");
 
         // --- G. Server Cooldown (IDoubleProperty vs GetServerTimestamp) & 0x10002253 0-Charge Skip-to-Ready ---
+        // Advance past Displacement's 2.2s pending-cast grace (cast at t=1.4 -> expires at t=3.6)
+        clockOffsetProp.SetValue(engine, 4.0);
         // Observe Displacement charges positive (2) first, then drop to 0 so observed-positive triggers NoCharges.
         mock.EntityDoubleProps[timerPropDeathWard] = mock.ServerTimestamp + 15.0; // Death Ward on server CD
         mock.EntityInt32Props[chargePropDisplacement] = 2; // Positive charge observation
@@ -999,14 +1024,21 @@ internal static class Program
         mock.EntityInt32Props[chargePropDisplacement] = 3;
 
         // --- H. PreFight Silent When Unarmed & Active When Armed ---
+        clockOffsetProp.SetValue(engine, 6.0);
         mock.ActiveEffects.Clear();
         mock.ActiveEffects[101] = new MockActiveEffect { EffectId = 101, EffectDid = 0x55000001, Name = "Death Ward", Expiration = DateTime.UtcNow.AddMinutes(5) };
         mock.ActiveEffects[102] = new MockActiveEffect { EffectId = 102, EffectDid = 0x55000002, Name = "Displacement", Expiration = DateTime.UtcNow.AddMinutes(3) };
         mock.ActiveEffects[103] = new MockActiveEffect { EffectId = 103, EffectDid = 0x55000003, Name = "Haste", Expiration = DateTime.UtcNow.AddMinutes(2) };
         await (Task)tickOnce.Invoke(engine, null)!;
 
+        object snapUnarmedDefault = getHud.Invoke(engine, null)!;
+        Assert((bool)snapUnarmedDefault.GetType().GetProperty("Visible")!.GetValue(snapUnarmedDefault)!,
+            "With default AutoHideWhenAllActive=false, HUD stays calmly visible showing closest-to-refresh buff");
+        Assert(((Array)snapUnarmedDefault.GetType().GetProperty("Queue")!.GetValue(snapUnarmedDefault)!).Length == 0, "PreFight must stay silent when unarmed");
+
+        await mock.InvokeChatCommandAsync("bb", "hud autohide on");
         object snapUnarmed = getHud.Invoke(engine, null)!;
-        Assert(!(bool)snapUnarmed.GetType().GetProperty("Visible")!.GetValue(snapUnarmed)!, "HUD must auto-hide when all Core/Opt active and PreFight unarmed");
+        Assert(!(bool)snapUnarmed.GetType().GetProperty("Visible")!.GetValue(snapUnarmed)!, "HUD must auto-hide when /bb hud autohide on and all Core/Opt active");
         Assert(((Array)snapUnarmed.GetType().GetProperty("Queue")!.GetValue(snapUnarmed)!).Length == 0, "PreFight must stay silent when unarmed");
 
         await mock.InvokeChatCommandAsync("bb", "prep");
@@ -1018,7 +1050,8 @@ internal static class Program
         mock.ActionInvokes.Clear();
         await mock.InvokeChatCommandAsync("bb", "cast");
         Assert(mock.ActionInvokes.Contains((prepActionDid, mock.CharacterId)), "/bb cast must cast armed PreFight buff");
-        Pass("PreFight silent when unarmed (AutoHide), active & castable when armed via /bb prep");
+        await mock.InvokeChatCommandAsync("bb", "hud autohide off");
+        Pass("PreFight silent when unarmed (calm ambient default + /bb hud autohide on/off), active & castable when armed via /bb prep");
 
         // --- I. On-Cast EffectDid Learning + OnEffectDialog (EffectSpellDid) + Guild Buff 0x1000B046 Filtering ---
         // Cast Tenser's just happened (within 3.0s learning window).
@@ -1225,44 +1258,451 @@ internal static class Program
         await mock.RaiseSdkKeyAsync(0x42, ctrl: true, shift: true, alt: false, win: false, isDown: true);
         Assert(mock.HotbarInvokes.Count == 0, "Post-capture held key-repeat KeyDown without KeyUp must be suppressed");
 
-        // Release key, then fresh rising-edge KeyDown -> fires exactly 1 cast; held repeat KeyDown -> ignored!
+        // Release key, then fresh rising-edge KeyDown -> with default SingleButtonCastAll=true, starts Cast All and fires Buff #1!
+        Assert((bool)settingsType.GetProperty("SingleButtonCastAll")!.GetValue(readSettings.Invoke(engine, null)!)!,
+            "SingleButtonCastAll must default to true");
         await mock.RaiseSdkKeyAsync(0x42, ctrl: true, shift: true, alt: false, win: false, isDown: false);
         await mock.RaiseSdkKeyAsync(0x42, ctrl: true, shift: true, alt: false, win: false, isDown: true);
-        Assert(mock.HotbarInvokes.Count == 1, $"Expected exactly 1 cast on rising-edge KeyDown, got {mock.HotbarInvokes.Count}");
+        Assert(mock.HotbarInvokes.Count == 1, $"Expected exactly 1 initial cast on rising-edge KeyDown, got {mock.HotbarInvokes.Count}");
+        Assert(getHud.Invoke(engine, null)!.GetType().GetProperty("CastSequence")!.GetValue(getHud.Invoke(engine, null)!) is not null,
+            "Default Ctrl+Shift+B must start sequential Cast All (SingleButtonCastAll=true)");
         await mock.RaiseSdkKeyAsync(0x42, ctrl: true, shift: true, alt: false, win: false, isDown: true);
         Assert(mock.HotbarInvokes.Count == 1, "Repeated KeyDown without KeyUp must be ignored (rising-edge only)");
-
-        // 5. After KeyUp + dedupe window, next KeyDown casts #2 (Displacement)
         await mock.RaiseSdkKeyAsync(0x42, ctrl: true, shift: true, alt: false, win: false, isDown: false);
-        clockOffsetProp.SetValue(engine, 12.5);
-        await mock.RaiseSdkKeyAsync(0x42, ctrl: true, shift: true, alt: false, win: false, isDown: true);
-        Assert(mock.HotbarInvokes.Count == 2, "Second press after KeyUp must cast next ready buff (#2)");
-        Pass("Pure-managed 8-arg HotKeyEventArgs: Win+Key/KeyUp rejection, lock-free capture, post-capture repeat suppression & rising-edge dispatch");
 
-        // --- L. Chat Commands (/bb & /buffbot) ---
+        // Confirm Buff #1 via OnHotbarUsage -> advance past animation/GCD -> Buff #2 (Displacement) fires automatically from ONE press!
+        await mock.RaiseHotbarUsageAsync(0, 0, 0x70001001u);
+        clockOffsetProp.SetValue(engine, 13.4);
+        await (Task)tickOnce.Invoke(engine, null)!;
+        Assert(mock.HotbarInvokes.Count == 2 && mock.HotbarInvokes[1].Slot == 1,
+            $"Single Ctrl+Shift+B press must cast Buff #1 -> Buff #2 sequentially, got count={mock.HotbarInvokes.Count}");
+
+        // Second rising-edge Ctrl+Shift+B toggles active sequence OFF cleanly!
+        clockOffsetProp.SetValue(engine, 13.7);
+        await mock.RaiseSdkKeyAsync(0x42, ctrl: true, shift: true, alt: false, win: false, isDown: true);
+        await mock.RaiseSdkKeyAsync(0x42, ctrl: true, shift: true, alt: false, win: false, isDown: false);
+        Assert(getHud.Invoke(engine, null)!.GetType().GetProperty("CastSequence")!.GetValue(getHud.Invoke(engine, null)!) is null,
+            "Second press of Ctrl+Shift+B must toggle active Cast All OFF cleanly");
+
+        // /bb single off -> SingleButtonCastAll=false -> Ctrl+Shift+B casts 1 single buff per tap!
+        mock.ChatMessages.Clear();
+        await mock.InvokeChatCommandAsync("bb", "single off");
+        Assert(!(bool)settingsType.GetProperty("SingleButtonCastAll")!.GetValue(readSettings.Invoke(engine, null)!)!,
+            "/bb single off must set SingleButtonCastAll=false");
+        mock.HotbarInvokes.Clear();
+        clockOffsetProp.SetValue(engine, 18.0);
+        await (Task)tickOnce.Invoke(engine, null)!;
+        await mock.RaiseSdkKeyAsync(0x42, ctrl: true, shift: true, alt: false, win: false, isDown: true);
+        await mock.RaiseSdkKeyAsync(0x42, ctrl: true, shift: true, alt: false, win: false, isDown: false);
+        Assert(mock.HotbarInvokes.Count == 1, $"SingleButtonCastAll=false: Ctrl+Shift+B must cast 1 buff, got {mock.HotbarInvokes.Count}");
+        Assert(getHud.Invoke(engine, null)!.GetType().GetProperty("CastSequence")!.GetValue(getHud.Invoke(engine, null)!) is null,
+            "SingleButtonCastAll=false: Ctrl+Shift+B must NOT start CastSequence");
+        clockOffsetProp.SetValue(engine, 19.6);
+        await (Task)tickOnce.Invoke(engine, null)!;
+        Assert(mock.HotbarInvokes.Count == 1, "SingleButtonCastAll=false: subsequent ticks must NOT auto-cast Buff #2");
+        await mock.RaiseSdkKeyAsync(0x42, ctrl: true, shift: true, alt: false, win: false, isDown: true);
+        await mock.RaiseSdkKeyAsync(0x42, ctrl: true, shift: true, alt: false, win: false, isDown: false);
+        Assert(mock.HotbarInvokes.Count == 2, "SingleButtonCastAll=false: second press casts Buff #2");
+
+        // Restore /bb single on
+        await mock.InvokeChatCommandAsync("bb", "single on");
+        Assert((bool)settingsType.GetProperty("SingleButtonCastAll")!.GetValue(readSettings.Invoke(engine, null)!)!,
+            "/bb single on must restore SingleButtonCastAll=true");
+        Pass("Pure-managed 8-arg HotKeyEventArgs: Win+Key/KeyUp rejection, lock-free capture, SingleButtonCastAll sequential default + toggle off + /bb single off 1-per-tap");
+
+        // --- K2. v1.1.0: DDO GCD/Stage/ProgressBar Gate, 0.5s Retry-Until-DH-Confirms, CastAllPreFightHotkey & User-Action Hard-Stops ---
+        Type hkBindingType = pluginAsm.GetType("VoK.BuffBot.HotkeyBinding")!;
+        object sCastAll = readSettings.Invoke(engine, null)!;
+        settingsType.GetProperty("CastAllHotkey")!.SetValue(sCastAll, Activator.CreateInstance(hkBindingType, [0x41, true, true, false]));     // Ctrl+Shift+A
+        settingsType.GetProperty("CastAllPreFightHotkey")!.SetValue(sCastAll, Activator.CreateInstance(hkBindingType, [0x50, true, true, false])); // Ctrl+Shift+P
+        settingsType.GetProperty("CastAnimationDelaySeconds")!.SetValue(sCastAll, 1.0);
+        settingsType.GetProperty("GlobalCooldownFloorSeconds")!.SetValue(sCastAll, 0.8);
+        settingsType.GetProperty("CastRetryIntervalSeconds")!.SetValue(sCastAll, 0.5);
+        settingsType.GetProperty("StopCastAllOnUserAction")!.SetValue(sCastAll, true);
+        saveSettings.Invoke(engine, [sCastAll]);
+
+        mock.ActiveEffects.Clear();
+        clockOffsetProp.SetValue(engine, 30.0);
+
+        // Progress bar blocks while active and auto-clears at 10.0s safety cap (missed OnProgressStop)
+        await mock.RaiseProgressStartAsync("Using Scroll...");
+        Assert((bool)getHud.Invoke(engine, null)!.GetType().GetProperty("IsActivelyCasting")!.GetValue(getHud.Invoke(engine, null)!)!,
+            "OnProgressStart sets IsActivelyCasting=true");
+        clockOffsetProp.SetValue(engine, 40.5);
+        evalNow.Invoke(engine, null);
+        Assert(!(bool)getHud.Invoke(engine, null)!.GetType().GetProperty("IsActivelyCasting")!.GetValue(getHud.Invoke(engine, null)!)!,
+            "Progress bar 10.0s safety cap clears IsActivelyCasting even if OnProgressStop was missed");
+
+        // Hydrated Spell_CastStage=2 + Server Spell GCD blocks; OnProgressStart/OnProgressStop MUST preserve hydrated server GCD & stage!
+        mock.ServerTimestamp = 8000.0;
+        mock.EntityDoubleProps[SpellGlobalCooldownTimerPropId] = 8001.0;
+        mock.EntityInt32Props[SpellCastStagePropId] = 2;
+        clockOffsetProp.SetValue(engine, 50.0);
+        await (Task)tickOnce.Invoke(engine, null)!;
+        object snapServerCast = getHud.Invoke(engine, null)!;
+        Assert((bool)snapServerCast.GetType().GetProperty("IsActivelyCasting")!.GetValue(snapServerCast)!, "Hydrated 0x10000B7B=2 sets IsActivelyCasting");
+        Assert((double)snapServerCast.GetType().GetProperty("GlobalCooldownRemainingSeconds")!.GetValue(snapServerCast)! > 0.8, "Hydrated 0x10001DCE reports Spell GCD");
+        await mock.RaiseProgressStartAsync("Using Scroll...");
+        await mock.RaiseProgressStopAsync("Using Scroll...");
+        object snapAfterProgStop = getHud.Invoke(engine, null)!;
+        Assert((bool)snapAfterProgStop.GetType().GetProperty("IsActivelyCasting")!.GetValue(snapAfterProgStop)!,
+            "OnProgressStop must NOT clobber hydrated Spell_CastStage=2");
+        Assert((double)snapAfterProgStop.GetType().GetProperty("GlobalCooldownRemainingSeconds")!.GetValue(snapAfterProgStop)! > 0.8,
+            "OnProgressStop must NOT clobber hydrated 0x10001DCE server Spell GCD");
+        mock.EntityDoubleProps.Clear();
+        mock.EntityInt32Props[SpellCastStagePropId] = 0;
+        clockOffsetProp.SetValue(engine, 52.0);
+        await (Task)tickOnce.Invoke(engine, null)!;
+
+        // Start CastAll via Ctrl+Shift+A -> Attempt #1 fires immediately; ignored on #1 & #2 -> 0.5s retry #3 confirmed via OnHotbarUsage + OnEffectExpress -> advances to Buff #2!
+        mock.HotbarInvokes.Clear();
+        mock.ActionInvokes.Clear();
+        clockOffsetProp.SetValue(engine, 60.0);
+        await mock.RaiseSdkKeyAsync(0x41, ctrl: true, shift: true, alt: false, win: false, isDown: true);
+        await mock.RaiseSdkKeyAsync(0x41, ctrl: true, shift: true, alt: false, win: false, isDown: false);
+        Assert(mock.HotbarInvokes.Count == 1 && mock.HotbarInvokes[0].Slot == 0u, "CastAllHotkey fires Attempt #1 for Death Ward (bar 0 slot 0)");
+
+        // Audit #224 regression: concurrent/re-entrant ExecuteSequenceAttempt within CastRetryIntervalSeconds MUST bail cleanly without double-invoking!
+        MethodInfo execSeqAttempt = engineType.GetMethod("ExecuteSequenceAttempt", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        object dwDef = ((Array)settingsType.GetProperty("Buffs")!.GetValue(readSettings.Invoke(engine, null)!)!).GetValue(0)!;
+        Type obsType = pluginAsm.GetType("VoK.BuffBot.ActiveBuffObservation")!;
+        Array emptyObs = Array.CreateInstance(obsType, 0);
+        clockOffsetProp.SetValue(engine, 60.05);
+        object dupAttemptRes = execSeqAttempt.Invoke(engine, [dwDef, null, mock.CharacterId, emptyObs])!;
+        Assert(!(bool)dupAttemptRes.GetType().GetField("Item1")!.GetValue(dupAttemptRes)!,
+            "Concurrent ExecuteSequenceAttempt within retry interval must bail cleanly (Dispatched=false)");
+        Assert(mock.HotbarInvokes.Count == 1,
+            "Concurrent ExecuteSequenceAttempt must NOT double-invoke InvokeHotbar or burn a second retry");
+
+        // InputState.Released must NEVER cancel CastAll!
+        clockOffsetProp.SetValue(engine, 60.35);
+        await mock.RaiseUserInputStateAsync(100u, pressed: false, timestamp: 1UL);
+        Assert(getHud.Invoke(engine, null)!.GetType().GetProperty("CastSequence")!.GetValue(getHud.Invoke(engine, null)!) is not null,
+            "OnUserInputState(Released) must NEVER cancel CastAll");
+
+        // Retry #2 at +0.55s -> still targets Death Ward (slot 0)!
+        clockOffsetProp.SetValue(engine, 60.55);
+        await (Task)tickOnce.Invoke(engine, null)!;
+        Assert(mock.HotbarInvokes.Count == 2 && mock.HotbarInvokes[1].Slot == 0u, "0.5s retry #2 keeps targeting unconfirmed Death Ward");
+
+        // Retry #3 at +1.10s -> DH confirms via OnHotbarUsage(bar 0, slot 0) + duplicate echo within 0.50s MUST NOT self-cancel!
+        clockOffsetProp.SetValue(engine, 61.10);
+        await (Task)tickOnce.Invoke(engine, null)!;
+        Assert(mock.HotbarInvokes.Count == 3 && mock.HotbarInvokes[2].Slot == 0u, "0.5s retry #3 fires Death Ward");
+        await mock.RaiseHotbarUsageAsync(bar: 0u, slot: 0u, refDid: outerDeathWardDid);
+        clockOffsetProp.SetValue(engine, 61.15);
+        await mock.RaiseHotbarUsageAsync(bar: 0u, slot: 0u, refDid: outerDeathWardDid);
+        Assert(getHud.Invoke(engine, null)!.GetType().GetProperty("CastSequence")!.GetValue(getHud.Invoke(engine, null)!) is not null,
+            "Duplicate OnHotbarUsage echo within 0.50s must NOT self-cancel CastSequence");
+        mock.ActiveEffects[101] = new MockActiveEffect { EffectId = 101, EffectDid = 0x55000001, Name = "Death Ward", Expiration = DateTime.UtcNow.AddMinutes(5) };
+        await mock.RaiseEffectExpressAsync(101, 0x55000001, 300f);
+
+        // At +1.60s (inside 1.0s post-confirm animation delay): waits before Buff #2!
+        clockOffsetProp.SetValue(engine, 61.60);
+        await (Task)tickOnce.Invoke(engine, null)!;
+        Assert(mock.HotbarInvokes.Count == 3, "Post-confirm animation delay holds before Buff #2");
+
+        // At +2.20s (past 1.0s animation delay): advances cleanly to Buff #2 (Displacement, slot 1)!
+        clockOffsetProp.SetValue(engine, 62.20);
+        await (Task)tickOnce.Invoke(engine, null)!;
+        Assert(mock.HotbarInvokes.Count == 4 && mock.HotbarInvokes[3].Slot == 1u, "Advances cleanly to Buff #2 (Displacement) after Buff #1 confirmed & animation cleared");
+
+        // Hard-stop #1: RunningForward = true aborts immediately with 0 subsequent casts!
+        mock.RunningForward = true;
+        clockOffsetProp.SetValue(engine, 62.80);
+        await (Task)tickOnce.Invoke(engine, null)!;
+        Assert(getHud.Invoke(engine, null)!.GetType().GetProperty("CastSequence")!.GetValue(getHud.Invoke(engine, null)!) is null,
+            "RunningForward=true hard-stops CastAll immediately");
+        Assert(mock.HotbarInvokes.Count == 4, "0 casts dispatched after RunningForward hard-stop");
+        mock.RunningForward = false;
+
+        // Hard-stop #1b: IsHeldAttack() = true aborts immediately with 0 subsequent casts!
+        clockOffsetProp.SetValue(engine, 63.5);
+        await mock.InvokeChatCommandAsync("bb", "castall");
+        int countBeforeAttack = mock.HotbarInvokes.Count;
+        mock.HeldAttack = true;
+        clockOffsetProp.SetValue(engine, 64.1);
+        await (Task)tickOnce.Invoke(engine, null)!;
+        Assert(getHud.Invoke(engine, null)!.GetType().GetProperty("CastSequence")!.GetValue(getHud.Invoke(engine, null)!) is null,
+            "IsHeldAttack()=true hard-stops CastAll immediately");
+        Assert(mock.HotbarInvokes.Count == countBeforeAttack, "0 casts dispatched after IsHeldAttack hard-stop");
+        mock.HeldAttack = false;
+
+        // Hard-stop #2: Unsolicited OnHotbarUsage on another slot aborts immediately!
+        clockOffsetProp.SetValue(engine, 65.0);
+        await mock.InvokeChatCommandAsync("bb", "castall");
+        int countBeforeUnsolicited = mock.HotbarInvokes.Count;
+        await mock.RaiseHotbarUsageAsync(bar: 3u, slot: 8u, refDid: 0x70009999u);
+        Assert(getHud.Invoke(engine, null)!.GetType().GetProperty("CastSequence")!.GetValue(getHud.Invoke(engine, null)!) is null,
+            "Unsolicited OnHotbarUsage hard-stops CastAll immediately");
+        clockOffsetProp.SetValue(engine, 66.0);
+        await (Task)tickOnce.Invoke(engine, null)!;
+        Assert(mock.HotbarInvokes.Count == countBeforeUnsolicited, "0 casts after unsolicited OnHotbarUsage");
+
+        // Hard-stop #3: OnUserInputState(Pressed) outside guard window aborts immediately!
+        clockOffsetProp.SetValue(engine, 70.0);
+        await mock.InvokeChatCommandAsync("bb", "castall");
+        int countBeforePressed = mock.HotbarInvokes.Count;
+        clockOffsetProp.SetValue(engine, 70.35);
+        await mock.RaiseUserInputStateAsync(100u, pressed: true, timestamp: 2UL);
+        Assert(getHud.Invoke(engine, null)!.GetType().GetProperty("CastSequence")!.GetValue(getHud.Invoke(engine, null)!) is null,
+            "OnUserInputState(Pressed) outside guard window hard-stops CastAll immediately");
+        clockOffsetProp.SetValue(engine, 71.0);
+        await (Task)tickOnce.Invoke(engine, null)!;
+        Assert(mock.HotbarInvokes.Count == countBeforePressed, "0 casts after OnUserInputState(Pressed) hard-stop");
+
+        // Hard-stop #4: CastAllPreFightHotkey arms PreFight + casts, then KeyDown(Escape) aborts immediately!
+        clockOffsetProp.SetValue(engine, 75.0);
+        mock.ActionInvokes.Clear();
+        await mock.RaiseSdkKeyAsync(0x50, ctrl: true, shift: true, alt: false, win: false, isDown: true);
+        await mock.RaiseSdkKeyAsync(0x50, ctrl: true, shift: true, alt: false, win: false, isDown: false);
+        Assert((bool)getHud.Invoke(engine, null)!.GetType().GetProperty("PreFightArmed")!.GetValue(getHud.Invoke(engine, null)!)!,
+            "CastAllPreFightHotkey auto-arms PreFight window");
+        Assert(mock.ActionInvokes.Contains((prepActionDid, mock.CharacterId)), "CastAllPreFightHotkey dispatches Tenser's");
+        int actionCountBeforeEsc = mock.ActionInvokes.Count;
+        await mock.RaiseSdkKeyAsync(0x1B, ctrl: false, shift: false, alt: false, win: false, isDown: true);
+        await mock.RaiseSdkKeyAsync(0x1B, ctrl: false, shift: false, alt: false, win: false, isDown: false);
+        Assert(getHud.Invoke(engine, null)!.GetType().GetProperty("CastSequence")!.GetValue(getHud.Invoke(engine, null)!) is null,
+            "KeyDown(Escape) hard-stops CastAll immediately");
+        clockOffsetProp.SetValue(engine, 76.0);
+        await (Task)tickOnce.Invoke(engine, null)!;
+        Assert(mock.ActionInvokes.Count == actionCountBeforeEsc, "0 casts after Escape hard-stop");
+
+        // /bb stop, /bb retry, /bb delay, /bb gcd commands
+        await mock.InvokeChatCommandAsync("bb", "stop");
+        await mock.InvokeChatCommandAsync("bb", "retry 0.40");
+        await mock.InvokeChatCommandAsync("bb", "delay 0.65");
+        await mock.InvokeChatCommandAsync("bb", "gcd 0.75");
+        object tunedSettings = readSettings.Invoke(engine, null)!;
+        Assert(Math.Abs((double)settingsType.GetProperty("CastRetryIntervalSeconds")!.GetValue(tunedSettings)! - 0.40) < 1e-6, "/bb retry persisted 0.40");
+        Assert(Math.Abs((double)settingsType.GetProperty("CastAnimationDelaySeconds")!.GetValue(tunedSettings)! - 0.65) < 1e-6, "/bb delay persisted 0.65");
+        Assert(Math.Abs((double)settingsType.GetProperty("GlobalCooldownFloorSeconds")!.GetValue(tunedSettings)! - 0.75) < 1e-6, "/bb gcd persisted 0.75");
+        Pass("v1.1.0 DH 5 GCD/Stage/ProgressBar gate, 0.5s retry-until-DH-confirms, CastAllPreFightHotkey, /bb commands & user-action hard-stops");
+
+        // --- K3. v1.1.0: Per-Buff Extend Metamagic (Strict CharacterHasExtend + SupportsExtend Gating & SetHotbarShortcut Sync) ---
+        MethodInfo setExtendMode = engineType.GetMethod("SetBuffExtendMode", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        MethodInfo addOrUpdateBuff = engineType.GetMethod("AddOrUpdateBuff", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        PropertyInfo charHasExtendProp = engineType.GetProperty("CharacterHasExtend", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        object extStd = Enum.Parse(buffExtendType, "Standard");
+        object extOn = Enum.Parse(buffExtendType, "AlwaysOn");
+        object extOff = Enum.Parse(buffExtendType, "AlwaysOff");
+
+        const uint hasteHotbarDid = 0x70000678u;
+        const uint nonExtendAbilityDid = 0x70019991u;
+        mock.WeenieProps[hasteHotbarDid] = new MockWeenieProps
+        {
+            Name = "Haste",
+            IsActive = true,
+            SpellMetamagicFlags = 0xB1 // bit 0x1 (Extend) set
+        };
+        mock.WeenieProps[nonExtendAbilityDid] = new MockWeenieProps
+        {
+            Name = "Shield Clickie",
+            IsActive = true,
+            SpellMetamagicFlags = 0x10 // Quicken only, NO bit 0x1 (Extend)
+        };
+        mock.HotbarSlots.RemoveAll(s => s.Bar == 0u && (s.Slot == 2u || s.Slot == 3u));
+        mock.HotbarSlots.Add(new MockHotbarSlot
+        {
+            Bar = 0u,
+            Slot = 2u, // Bar 1 Slot 3
+            ShortcutType = 2u,
+            ReferenceDid = hasteHotbarDid,
+            MetamagicsOn = 0x0010, // Quicken ON
+            MetamagicsOff = 0x0001 // Extend OFF
+        });
+        mock.HotbarSlots.Add(new MockHotbarSlot
+        {
+            Bar = 0u,
+            Slot = 3u, // Bar 1 Slot 4
+            ShortcutType = 2u,
+            ReferenceDid = nonExtendAbilityDid,
+            MetamagicsOn = 0x0000,
+            MetamagicsOff = 0x0000
+        });
+
+        // 1. Non-Extend character (0x1000203D == 0, no Extend feat in build/trees/hotbar)
+        mock.EntityInt32Props[FeatMetamagicExtendPropId] = 0;
+        mock.CharacterFeatDids.Clear();
+        mock.SetHotbarShortcutCalls.Clear();
+        mock.ActiveEffects.Clear();
+        clockOffsetProp.SetValue(engine, 80.0);
+        await (Task)tickOnce.Invoke(engine, null)!;
+
+        Assert(!(bool)charHasExtendProp.GetValue(engine)!, "Non-Extend character must report CharacterHasExtend == false");
+        Assert(!(bool)getHud.Invoke(engine, null)!.GetType().GetProperty("CharacterHasExtend")!.GetValue(getHud.Invoke(engine, null)!)!,
+            "HUD snapshot must report CharacterHasExtend == false");
+
+        // Pre-load ExtendMode=AlwaysOn on a hotbar buff to prove cast-time NEVER calls SetHotbarShortcut when !CharacterHasExtend!
+        object sExtTest = readSettings.Invoke(engine, null)!;
+        Array extBuffArr = Array.CreateInstance(buffDefType, 2);
+        extBuffArr.SetValue(MakeBuff("haste-hb", "Haste", 0, 1, 3, 0u, extendMode: 1), 0);          // AlwaysOn pre-loaded
+        extBuffArr.SetValue(MakeBuff("non-ext", "Shield Clickie", 0, 1, 4, 0u, extendMode: 0), 1); // Standard
+        settingsType.GetProperty("Buffs")!.SetValue(sExtTest, extBuffArr);
+        saveSettings.Invoke(engine, [sExtTest]);
+        clockOffsetProp.SetValue(engine, 81.0);
+        await (Task)tickOnce.Invoke(engine, null)!;
+
+        // Refuses SetBuffExtendMode and /bb extend on non-Extend character
+        object refuseNonExt = setExtendMode.Invoke(engine, ["non-ext", extOn])!;
+        Assert(!(bool)refuseNonExt.GetType().GetField("Item1")!.GetValue(refuseNonExt)!, "SetBuffExtendMode must reject non-Extend character");
+        Assert(((string)refuseNonExt.GetType().GetField("Item2")!.GetValue(refuseNonExt)!).Contains("Extend Spell feat", StringComparison.OrdinalIgnoreCase),
+            "Refusal message must explain missing Extend Spell feat");
+        mock.ChatMessages.Clear();
+        await mock.InvokeChatCommandAsync("bb", "extend non-ext on");
+        Assert(mock.ChatMessages.Any(m => m.Contains("Extend Spell feat", StringComparison.OrdinalIgnoreCase)),
+            "/bb extend must reject non-Extend character");
+
+        // Casting pre-loaded AlwaysOn buff on non-Extend character MUST NEVER call SetHotbarShortcut!
+        mock.HotbarInvokes.Clear();
+        mock.SetHotbarShortcutCalls.Clear();
+        clockOffsetProp.SetValue(engine, 85.0);
+        object castNoFeat = castNext.Invoke(engine, [null, false])!;
+        Assert((bool)castNoFeat.GetType().GetField("Item1")!.GetValue(castNoFeat)!, "Cast still dispatches on non-Extend character");
+        Assert(mock.SetHotbarShortcutCalls.Count == 0,
+            $"Non-Extend character must NEVER call SetHotbarShortcut even when profile had AlwaysOn (saw {mock.SetHotbarShortcutCalls.Count})");
+
+        // 2. Extend character via 0x1000203D == 1 -> enables AlwaysOn on Haste (preserving Quicken 0x0010, clearing Off 0x0001 -> 0x0011/0x0000)
+        mock.EntityInt32Props[FeatMetamagicExtendPropId] = 1;
+        clockOffsetProp.SetValue(engine, 88.0);
+        await (Task)tickOnce.Invoke(engine, null)!;
+        Assert((bool)charHasExtendProp.GetValue(engine)!, "0x1000203D == 1 must set CharacterHasExtend == true");
+        Assert((bool)getHud.Invoke(engine, null)!.GetType().GetProperty("CharacterHasExtend")!.GetValue(getHud.Invoke(engine, null)!)!,
+            "HUD snapshot must report CharacterHasExtend == true");
+
+        // Reset haste-hb to Standard first so transition to AlwaysOn writes hotbar immediately
+        _ = setExtendMode.Invoke(engine, ["haste-hb", extStd]);
+        mock.HotbarSlots.Single(s => s.Bar == 0u && s.Slot == 2u).MetamagicsOn = 0x0010;
+        mock.HotbarSlots.Single(s => s.Bar == 0u && s.Slot == 2u).MetamagicsOff = 0x0001;
+        mock.SetHotbarShortcutCalls.Clear();
+
+        object acceptHaste = setExtendMode.Invoke(engine, ["haste-hb", extOn])!;
+        Assert((bool)acceptHaste.GetType().GetField("Item1")!.GetValue(acceptHaste)!, "SetBuffExtendMode(AlwaysOn) must succeed on extendable Haste");
+        Assert(mock.SetHotbarShortcutCalls.Count == 1, $"Expected 1 SetHotbarShortcut call, got {mock.SetHotbarShortcutCalls.Count}");
+        var call1 = mock.SetHotbarShortcutCalls[0];
+        Assert(call1 == (0u, 2u, 2u, hasteHotbarDid, (ushort)0x0011, (ushort)0x0000),
+            $"Expected SetHotbarShortcut(0, 2, 2, 0x{hasteHotbarDid:X}, 0x0011, 0x0000), got {call1}");
+
+        // Rejects non-extendable ability (0x1000204C = 0x10 without bit 0x1)
+        mock.SetHotbarShortcutCalls.Clear();
+        object refuseUnsupported = setExtendMode.Invoke(engine, ["non-ext", extOn])!;
+        Assert(!(bool)refuseUnsupported.GetType().GetField("Item1")!.GetValue(refuseUnsupported)!,
+            "SetBuffExtendMode(AlwaysOn) must reject ability without bit 0x1 on 0x1000204C");
+        Assert(((string)refuseUnsupported.GetType().GetField("Item2")!.GetValue(refuseUnsupported)!).Contains("does not accept Extend Spell", StringComparison.OrdinalIgnoreCase),
+            "Refusal message must state ability does not accept Extend Spell");
+        Assert(mock.SetHotbarShortcutCalls.Count == 0, "Rejected ability must NOT call SetHotbarShortcut");
+
+        // /bb extend off -> 0x0010 / 0x0001, then /bb extend std -> 0x0010 / 0x0000
+        await mock.InvokeChatCommandAsync("bb", "extend haste-hb off");
+        Assert(mock.SetHotbarShortcutCalls.Last() == (0u, 2u, 2u, hasteHotbarDid, (ushort)0x0010, (ushort)0x0001),
+            "/bb extend off must set MetamagicsOn=0x0010, MetamagicsOff=0x0001");
+        await mock.InvokeChatCommandAsync("bb", "extend haste-hb std");
+        Assert(mock.SetHotbarShortcutCalls.Last() == (0u, 2u, 2u, hasteHotbarDid, (ushort)0x0010, (ushort)0x0000),
+            "/bb extend std must clear bit 0x0001 while preserving Quicken 0x0010");
+
+        // Cast-time sync during CastSequence: set haste-hb AlwaysOn, drift hotbar to (0x0010, 0x0001), start CastAll -> syncs to 0x0011/0x0000 without self-cancelling!
+        _ = setExtendMode.Invoke(engine, ["haste-hb", extOn]);
+        mock.HotbarSlots.Single(s => s.Bar == 0u && s.Slot == 2u).MetamagicsOn = 0x0010;
+        mock.HotbarSlots.Single(s => s.Bar == 0u && s.Slot == 2u).MetamagicsOff = 0x0001;
+        mock.SetHotbarShortcutCalls.Clear();
+        mock.HotbarInvokes.Clear();
+        clockOffsetProp.SetValue(engine, 92.0);
+        await mock.InvokeChatCommandAsync("bb", "castall");
+        Assert(mock.SetHotbarShortcutCalls.Count == 1
+            && mock.SetHotbarShortcutCalls[0] == (0u, 2u, 2u, hasteHotbarDid, (ushort)0x0011, (ushort)0x0000),
+            "CastSequence must sync drifted hotbar slot to 0x0011/0x0000 right before InvokeHotbar");
+        Assert(mock.HotbarInvokes.Count == 1 && mock.HotbarInvokes[0].Slot == 2u, "CastSequence must invoke Haste slot after Extend sync");
+        await mock.RaiseUserInputStateAsync(100u, pressed: true, timestamp: 99UL); // within DispatchInputGuardSeconds
+        Assert(getHud.Invoke(engine, null)!.GetType().GetProperty("CastSequence")!.GetValue(getHud.Invoke(engine, null)!) is not null,
+            "SetHotbarShortcut guard must prevent CastSequence self-cancellation");
+        await mock.InvokeChatCommandAsync("bb", "stop");
+
+        // AddOrUpdateBuff from hotbar slot with MetamagicsOn & 0x0001 initializes ExtendMode = AlwaysOn
+        mock.HotbarSlots.Single(s => s.Bar == 0u && s.Slot == 2u).MetamagicsOn = 0x0011;
+        mock.HotbarSlots.Single(s => s.Bar == 0u && s.Slot == 2u).MetamagicsOff = 0x0000;
+        clockOffsetProp.SetValue(engine, 95.0);
+        await (Task)tickOnce.Invoke(engine, null)!;
+        addOrUpdateBuff.Invoke(engine, [MakeBuff("haste-imported", "Haste Imported", 1, 1, 3, 0u, extendMode: 0)]);
+        object importedDef = ((Array)settingsType.GetProperty("Buffs")!.GetValue(readSettings.Invoke(engine, null)!)!)
+            .Cast<object>().Single(b => (string)b.GetType().GetProperty("Id")!.GetValue(b)! == "haste-imported");
+        Assert(importedDef.GetType().GetProperty("ExtendMode")!.GetValue(importedDef)!.ToString() == "AlwaysOn",
+            "Importing buff from hotbar slot with MetamagicsOn & 0x0001 must initialize ExtendMode=AlwaysOn");
+
+        // Also verify feat-array detection (0x70002EDE) when 0x1000203D == 0 + OnLevelup refresh
+        mock.EntityInt32Props[FeatMetamagicExtendPropId] = 0;
+        mock.CharacterFeatDids.Add(ExtendSpellFeatDid);
+        await mock.RaiseLevelupAsync();
+        clockOffsetProp.SetValue(engine, 96.0);
+        await (Task)tickOnce.Invoke(engine, null)!;
+        Assert((bool)charHasExtendProp.GetValue(engine)!, "Build feat 0x70002EDE (Extend Spell) must set CharacterHasExtend == true");
+        Pass("v1.1.0 DH 5 Per-Buff Extend: CharacterHasExtend (0x1000203D & 0x70002EDE), SupportsExtend (0x1000204C), SetHotbarShortcut bit-preserving sync & CastSequence non-self-cancel");
+
+        // Restore Ori's original 4 buffs and clean Extend flags before Section L/M
+        mock.CharacterFeatDids.Clear();
+        mock.EntityInt32Props[FeatMetamagicExtendPropId] = 1; // keep Extend=true on Ori so Section M verifies CharA(Extend) -> CharB(non-Extend) reset!
+        object sRestoreOri = readSettings.Invoke(engine, null)!;
+        settingsType.GetProperty("Buffs")!.SetValue(sRestoreOri, buffArr);
+        saveSettings.Invoke(engine, [sRestoreOri]);
+        await (Task)tickOnce.Invoke(engine, null)!;
+        Assert((bool)charHasExtendProp.GetValue(engine)!, "Ori has CharacterHasExtend == true prior to character swap");
+
+        // --- L. Chat Commands (/bb & /buffbot) + RadialRing 0.000 px Jitter ---
         mock.ChatMessages.Clear();
         await mock.InvokeChatCommandAsync("bb", "status");
-        await mock.InvokeChatCommandAsync("bb", "town");
+        await mock.InvokeChatCommandAsync("bb", "town off");
+        Assert(!(bool)settingsType.GetProperty("SuppressInTown")!.GetValue(readSettings.Invoke(engine, null)!)!, "/bb town off must set SuppressInTown=false");
+        await mock.InvokeChatCommandAsync("bb", "town on");
+        Assert((bool)settingsType.GetProperty("SuppressInTown")!.GetValue(readSettings.Invoke(engine, null)!)!, "/bb town on must set SuppressInTown=true");
+        await mock.InvokeChatCommandAsync("bb", "hud off");
+        Assert(!(bool)settingsType.GetProperty("HudEnabled")!.GetValue(readSettings.Invoke(engine, null)!)!, "/bb hud off must set HudEnabled=false");
+        await mock.InvokeChatCommandAsync("bb", "hud on");
+        Assert((bool)settingsType.GetProperty("HudEnabled")!.GetValue(readSettings.Invoke(engine, null)!)!, "/bb hud on must set HudEnabled=true");
+        await mock.InvokeChatCommandAsync("bb", "hud autohide on");
+        Assert((bool)settingsType.GetProperty("AutoHideWhenAllActive")!.GetValue(readSettings.Invoke(engine, null)!)!, "/bb hud autohide on must set AutoHideWhenAllActive=true");
+        await mock.InvokeChatCommandAsync("bb", "hud autohide off");
+        Assert(!(bool)settingsType.GetProperty("AutoHideWhenAllActive")!.GetValue(readSettings.Invoke(engine, null)!)!, "/bb hud autohide off must set AutoHideWhenAllActive=false");
+        await mock.InvokeChatCommandAsync("bb", "hud radial");
+        Assert(settingsType.GetProperty("HudStyle")!.GetValue(readSettings.Invoke(engine, null)!)!.ToString() == "RadialRing", "/bb hud radial must switch to RadialRing");
+
+        // Verify RadialRing HudPresentation.Compute maintains 0.000 px slot width jitter across transitions
+        Type hudPresType = pluginAsm.GetType("VoK.BuffBot.HudPresentation")!;
+        MethodInfo computeFrame = hudPresType.GetMethod("Compute", BindingFlags.Static | BindingFlags.Public)!;
+        object radialSettingsSnap = readSettings.Invoke(engine, null)!;
+        double? radialBaselineW = null;
+        foreach (double rem in new[] { 3599.0, 600.0, 59.9, 28.0, 12.0, 0.1 })
+        {
+            mock.ActiveEffects[101] = new MockActiveEffect { EffectId = 101, EffectDid = 0x55000001, Name = "Death Ward", Duration = 3600f, Expiration = DateTime.UtcNow.AddSeconds(rem) };
+            await (Task)tickOnce.Invoke(engine, null)!;
+            object rf = computeFrame.Invoke(null, [getHud.Invoke(engine, null)!, radialSettingsSnap, false, false, 8.4, 4.6])!;
+            Assert(rf.GetType().GetProperty("Style")!.GetValue(rf)!.ToString() == "RadialRing", "Computed frame Style must be RadialRing");
+            double sw = (double)rf.GetType().GetProperty("CountdownSlotWidthPx")!.GetValue(rf)!;
+            radialBaselineW ??= sw;
+            Assert(Math.Abs(sw - radialBaselineW.Value) < 1e-9, $"RadialRing CountdownSlotWidthPx drifted at {rem}s: {sw} vs {radialBaselineW.Value}");
+        }
+
         await mock.InvokeChatCommandAsync("bb", "hud strip");
         await mock.InvokeChatCommandAsync("bb", "theme cannith");
         await mock.InvokeChatCommandAsync("bb", "snooze");
         await mock.InvokeChatCommandAsync("bb", "snooze clear");
         await mock.InvokeChatCommandAsync("buffbot", "help");
-        Assert(mock.ChatMessages.Count >= 7, $"Expected >= 7 chat responses, got {mock.ChatMessages.Count}");
+        Assert(mock.ChatMessages.Count >= 12, $"Expected >= 12 chat responses, got {mock.ChatMessages.Count}");
         object afterCmds = readSettings.Invoke(engine, null)!;
         Assert(settingsType.GetProperty("Theme")!.GetValue(afterCmds)!.ToString() == "CannithArcane", "/bb theme cannith must switch theme");
         Assert(settingsType.GetProperty("HudStyle")!.GetValue(afterCmds)!.ToString() == "ChipStrip", "/bb hud strip must switch to ChipStrip");
-        Pass("Chat commands (/bb & /buffbot: status, town, hud, theme, snooze, help)");
+        Pass("Chat commands (/bb & /buffbot: status, town on/off, hud on/off/radial/strip/autohide, theme, snooze, help) + RadialRing 0.000 px jitter");
 
         // --- M. Character-Swap (Direct CharA -> Blank CharB) & Logout Isolation ---
         int epochBeforeSwap = (int)sessionEpochProp.GetValue(engine)!;
         mock.CharacterId = 0x20000002UL;
         mock.EntityName = "";
         mock.FallbackCharacterName = ""; // Blank CharB name on first tick after swap!
+        mock.EntityInt32Props[FeatMetamagicExtendPropId] = 0; // CharB does NOT have Extend Spell!
+        mock.CharacterFeatDids.Clear();
         await (Task)tickOnce.Invoke(engine, null)!;
 
         int epochAfterSwap = (int)sessionEpochProp.GetValue(engine)!;
         Assert(epochAfterSwap > epochBeforeSwap, "Direct CharA -> blank CharB swap must increment SessionEpoch");
+        Assert(!(bool)charHasExtendProp.GetValue(engine)!, "Swapping from Extend CharA to non-Extend CharB must reset CharacterHasExtend == false");
         Assert(activeCharKeyProp.GetValue(engine) is null, "Blank CharB swap must reload shared profile (null active char key)");
         Array buffsAfterBlankSwap = (Array)settingsType.GetProperty("Buffs")!.GetValue(readSettings.Invoke(engine, null)!)!;
         Assert(buffsAfterBlankSwap.Length == 0, "CharA's buffs must NOT bleed into blank CharB");
@@ -1358,6 +1798,8 @@ internal static class Program
         public bool EffectIsHarmful { get; set; }
         public bool IsGuildBuff { get; set; }
         public int TargetType { get; set; }
+        public long? SpellMetamagicFlags { get; set; }
+        public long? FeatMetamagicFlags { get; set; }
     }
 
     private sealed class MockHotbarSlot
@@ -1367,6 +1809,8 @@ internal static class Program
         public uint ShortcutType { get; set; }
         public uint ReferenceDid { get; set; }
         public ulong ItemIid { get; set; }
+        public ushort MetamagicsOn { get; set; }
+        public ushort MetamagicsOff { get; set; }
     }
 
     private sealed class MockActiveEffect
@@ -1391,6 +1835,8 @@ internal static class Program
         public string EntityName = "";
         public string FallbackCharacterName = "Ori";
         public bool InTown;
+        public bool RunningForward;
+        public bool HeldAttack;
         public int LifeState = 4;
         public int SelfSpellPoints = 1000;
         public double ServerTimestamp = 1000.0;
@@ -1405,6 +1851,7 @@ internal static class Program
         public readonly List<uint[]> HydrationHistory = new();
         public int CharacterNameAsyncCalls;
         public readonly List<(uint Bar, uint Slot, ulong? Target)> HotbarInvokes = new();
+        public readonly List<(uint Bar, uint Slot, uint ShortcutType, uint Did, ushort On, ushort Off)> SetHotbarShortcutCalls = new();
         public readonly List<(uint ActionDid, ulong Target)> ActionInvokes = new();
         public readonly List<string> ChatMessages = new();
 
@@ -1429,6 +1876,13 @@ internal static class Program
         private readonly List<Delegate> _keyUpHandlers = new();
         private readonly List<Delegate> _loginHandlers = new();
         private readonly List<Delegate> _logoutHandlers = new();
+        private readonly List<Delegate> _progressStartHandlers = new();
+        private readonly List<Delegate> _progressStopHandlers = new();
+        private readonly List<Delegate> _runScriptHandlers = new();
+        private readonly List<Delegate> _userInputStateHandlers = new();
+        private readonly List<Delegate> _levelupHandlers = new();
+        private readonly List<Delegate> _allEnhancementsHandlers = new();
+        private readonly List<Delegate> _enhancementTreeHandlers = new();
         private readonly Dictionary<string, Delegate> _chatHandlers = new(StringComparer.OrdinalIgnoreCase);
 
         public MockDh5Host(Assembly sdk)
@@ -1491,6 +1945,25 @@ internal static class Program
                         return false;
                     return true;
                 }
+                case "SetHotbarShortcut":
+                {
+                    uint bar = (uint)args[0]!;
+                    uint slot = (uint)args[1]!;
+                    uint st = (uint)args[2]!;
+                    uint did = (uint)args[3]!;
+                    ushort on = (ushort)args[4]!;
+                    ushort off = (ushort)args[5]!;
+                    SetHotbarShortcutCalls.Add((bar, slot, st, did, on, off));
+                    var existing = HotbarSlots.FirstOrDefault(s => s.Bar == bar && s.Slot == slot);
+                    if (existing is not null)
+                    {
+                        existing.ShortcutType = st;
+                        existing.ReferenceDid = did;
+                        existing.MetamagicsOn = on;
+                        existing.MetamagicsOff = off;
+                    }
+                    return true;
+                }
                 case "InvokeAction":
                 {
                     uint did = (uint)args[0]!;
@@ -1501,6 +1974,10 @@ internal static class Program
                 case "Print":
                     ChatMessages.Add((string)args[0]!);
                     return true;
+                case "get_RunningForward":
+                    return RunningForward;
+                case "IsHeldAttack":
+                    return HeldAttack;
                 default:
                     return m.ReturnType.IsValueType && m.ReturnType != typeof(void)
                         ? Activator.CreateInstance(m.ReturnType)
@@ -1550,9 +2027,56 @@ internal static class Program
             "get_KeyUp" => CreateRegistrarProxy(m.ReturnType, _keyUpHandlers),
             "get_OnLogin" => CreateRegistrarProxy(m.ReturnType, _loginHandlers),
             "get_OnLogout" => CreateRegistrarProxy(m.ReturnType, _logoutHandlers),
+            "get_OnProgressStart" => CreateRegistrarProxy(m.ReturnType, _progressStartHandlers),
+            "get_OnProgressStop" => CreateRegistrarProxy(m.ReturnType, _progressStopHandlers),
+            "get_OnRunScript" => CreateRegistrarProxy(m.ReturnType, _runScriptHandlers),
+            "get_OnUserInputState" => CreateRegistrarProxy(m.ReturnType, _userInputStateHandlers),
+            "get_OnLevelup" => CreateRegistrarProxy(m.ReturnType, _levelupHandlers),
+            "get_OnAllEnhancementsUpdated" => CreateRegistrarProxy(m.ReturnType, _allEnhancementsHandlers),
+            "get_OnEnhancementTreeUpdated" => CreateRegistrarProxy(m.ReturnType, _enhancementTreeHandlers),
             "get_OnChatCommand" => CreateKeyedRegistrarProxy(m.ReturnType, _chatHandlers),
             _ => null
         };
+
+        public async Task RaiseLevelupAsync()
+        {
+            foreach (var h in _levelupHandlers)
+                await (Task)h.DynamicInvoke(new object?[] { null })!;
+        }
+
+        public async Task RaiseProgressStartAsync(string text)
+        {
+            foreach (var h in _progressStartHandlers)
+                await (Task)h.DynamicInvoke(text)!;
+        }
+
+        public async Task RaiseProgressStopAsync(string text)
+        {
+            foreach (var h in _progressStopHandlers)
+                await (Task)h.DynamicInvoke(text)!;
+        }
+
+        public async Task RaiseHotbarUsageAsync(uint bar, uint slot, uint refDid)
+        {
+            Type slotType = Sdk.GetType("VoK.Sdk.Ddo.IHotbarSlot")!;
+            object proxy = CreateProxy(slotType, (m, _) => m.Name switch
+            {
+                "get_Bar" => bar,
+                "get_Slot" => slot,
+                "get_ReferenceDid" => refDid,
+                _ => null
+            });
+            foreach (var h in _hotbarUsageHandlers)
+                await (Task)h.DynamicInvoke(proxy)!;
+        }
+
+        public async Task RaiseUserInputStateAsync(uint inputAction, bool pressed, ulong timestamp)
+        {
+            Type inputStateType = Sdk.GetType("VoK.Sdk.Ddo.InputState")!;
+            object stateVal = Enum.Parse(inputStateType, pressed ? "Pressed" : "Released");
+            foreach (var h in _userInputStateHandlers)
+                await (Task)h.DynamicInvoke(inputAction, stateVal, timestamp)!;
+        }
 
         // CRITICAL LINUX CI RULE: pure-managed internal 8-arg HotKeyEventArgs ctor (ZERO FromKeys / user32 MapVirtualKey!)
         public async Task RaiseSdkKeyAsync(int vk, bool ctrl, bool shift, bool alt, bool win, bool isDown)
@@ -1672,9 +2196,13 @@ internal static class Program
                         FeatActivationCounterNamePropertyId when wp.ChargePropId > 0 => CreateUInt32PropertyProxy(pid, wp.ChargePropId),
                         _ => null
                     },
-                    "GetBitFieldProperty" => pid == ActionTargetTypePropertyId && wp.TargetType != 0
-                        ? CreateBitFieldPropertyProxy(pid, wp.TargetType)
-                        : null,
+                    "GetBitFieldProperty" => pid switch
+                    {
+                        ActionTargetTypePropertyId when wp.TargetType != 0 => CreateBitFieldPropertyProxy(pid, wp.TargetType),
+                        SpellMetamagicFlagsPropId when wp.SpellMetamagicFlags.HasValue => CreateBitFieldPropertyProxy(pid, wp.SpellMetamagicFlags.Value),
+                        FeatMetamagicFlagsPropId when wp.FeatMetamagicFlags.HasValue => CreateBitFieldPropertyProxy(pid, wp.FeatMetamagicFlags.Value),
+                        _ => null
+                    },
                     "GetStringProperty" => pid switch
                     {
                         EffectNamePropertyId when !string.IsNullOrEmpty(wp.EffectName) => CreateStringPropertyProxy(pid, "Effect_Name", wp.EffectName),
@@ -1698,6 +2226,8 @@ internal static class Program
                         EffectIsHarmfulPropertyId when wp.EffectIsHarmful => CreateInt32PropertyProxy(pid, 1),
                         EffectIsGuildBuffPropertyId when wp.IsGuildBuff => CreateInt32PropertyProxy(pid, 1),
                         ActionTargetTypePropertyId when wp.TargetType != 0 => CreateBitFieldPropertyProxy(pid, wp.TargetType),
+                        SpellMetamagicFlagsPropId when wp.SpellMetamagicFlags.HasValue => CreateBitFieldPropertyProxy(pid, wp.SpellMetamagicFlags.Value),
+                        FeatMetamagicFlagsPropId when wp.FeatMetamagicFlags.HasValue => CreateBitFieldPropertyProxy(pid, wp.FeatMetamagicFlags.Value),
                         _ => null
                     },
                     _ => null
@@ -1719,6 +2249,8 @@ internal static class Program
                     "get_ShortcutType" => hs.ShortcutType,
                     "get_ReferenceDid" => hs.ReferenceDid,
                     "get_ItemIid" => hs.ItemIid,
+                    "get_MetamagicsOn" => hs.MetamagicsOn,
+                    "get_MetamagicsOff" => hs.MetamagicsOff,
                     _ => null
                 });
                 arr.SetValue(proxy, i);

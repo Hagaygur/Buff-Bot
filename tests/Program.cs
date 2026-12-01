@@ -24,6 +24,11 @@ internal static class Program
             RunHudPresentationAndTabularTests();
             RunHotkeyTests();
             RunSettingsAndStoreTests();
+            RunGlobalCastGateTests();
+            RunCastSequenceTests();
+            RunExtendMetamagicTests();
+            RunSingleButtonCastAllTests();
+            RunClosestToRefreshAndRadialHudTests();
 
             string? contractPath = null;
             for (int i = 0; i < args.Length - 1; i++)
@@ -527,6 +532,7 @@ internal static class Program
     {
         var settings = new Settings
         {
+            AutoHideWhenAllActive = true,
             SuppressInTown = true,
             SuppressWhileDead = true,
             EarlyRefreshSeconds = 12.0,
@@ -804,6 +810,817 @@ internal static class Program
         {
             if (Directory.Exists(tempDir))
                 Directory.Delete(tempDir, recursive: true);
+        }
+
+        // v1.1.0 Settings clamping & BuffDefinition.CastAnimationOverrideSeconds normalization/DeepCopy
+        var v110Wild = new Settings
+        {
+            GlobalCooldownFloorSeconds = 9.5,
+            CastAnimationDelaySeconds = -0.5,
+            CastRetryIntervalSeconds = 0.05,
+            MaxRetriesPerBuff = 99,
+            RespectGlobalCooldownOnSingleCast = false,
+            StopCastAllOnUserAction = false,
+            CastAllHotkey = new HotkeyBinding(0x10, true, false, false), // modifier-only -> Empty
+            CastAllEssentialHotkey = new HotkeyBinding(0x43, true, true, false),
+            CastAllOptionalHotkey = new HotkeyBinding(0x4F, true, true, false),
+            CastAllPreFightHotkey = new HotkeyBinding(0x50, true, true, false),
+            CancelCastAllHotkey = new HotkeyBinding(0x1B, false, false, false),
+            Buffs =
+            [
+                new BuffDefinition("scroll-dw", "Scroll of Death Ward", BuffCategory.Essential, Hotbar: 1, Slot: 1, CastAnimationOverrideSeconds: 12.5),
+                new BuffDefinition("neg-anim", "Haste", BuffCategory.Optional, Hotbar: 1, Slot: 2, CastAnimationOverrideSeconds: -2.0),
+                new BuffDefinition("nan-anim", "Blur", BuffCategory.Optional, Hotbar: 1, Slot: 3, CastAnimationOverrideSeconds: double.NaN)
+            ]
+        };
+        var v110Copy = v110Wild.Copy();
+        CheckEqual(v110Copy.GlobalCooldownFloorSeconds, 3.0, "GlobalCooldownFloorSeconds clamped to 3.0");
+        CheckEqual(v110Copy.CastAnimationDelaySeconds, 0.0, "CastAnimationDelaySeconds clamped to 0.0");
+        CheckEqual(v110Copy.CastRetryIntervalSeconds, 0.25, "CastRetryIntervalSeconds clamped to 0.25");
+        CheckEqual(v110Copy.MaxRetriesPerBuff, 30, "MaxRetriesPerBuff clamped to 30");
+        CheckEqual(v110Copy.RespectGlobalCooldownOnSingleCast, false, "RespectGlobalCooldownOnSingleCast preserved by Copy()");
+        CheckEqual(v110Copy.StopCastAllOnUserAction, false, "StopCastAllOnUserAction preserved by Copy()");
+        Check(v110Copy.CastAllHotkey.IsEmpty, "Modifier-only CastAllHotkey normalized to Empty");
+        CheckEqual(v110Copy.CastAllEssentialHotkey.Format(), "Ctrl+Shift+C", "CastAllEssentialHotkey preserved");
+        CheckEqual(v110Copy.CastAllOptionalHotkey.Format(), "Ctrl+Shift+O", "CastAllOptionalHotkey preserved");
+        CheckEqual(v110Copy.CastAllPreFightHotkey.Format(), "Ctrl+Shift+P", "CastAllPreFightHotkey preserved");
+        CheckEqual(v110Copy.CancelCastAllHotkey.Format(), "Esc", "CancelCastAllHotkey preserved");
+        CheckEqual(v110Copy.Buffs[0].CastAnimationOverrideSeconds, 6.0, "CastAnimationOverrideSeconds clamped to 6.0");
+        CheckEqual(v110Copy.Buffs[1].CastAnimationOverrideSeconds, 0.0, "Negative CastAnimationOverrideSeconds clamped to 0.0");
+        CheckEqual(v110Copy.Buffs[2].CastAnimationOverrideSeconds, 0.0, "NaN CastAnimationOverrideSeconds normalized to 0.0");
+
+        var preservedAnim = new BuffDefinition("scroll-a", "Scroll of Heal", Hotbar: 1, Slot: 4, CastAnimationOverrideSeconds: 2.25).DeepCopy();
+        CheckEqual(preservedAnim.CastAnimationOverrideSeconds, 2.25, "DeepCopy preserves CastAnimationOverrideSeconds");
+    }
+
+    private static void RunGlobalCastGateTests()
+    {
+        var tracker = new BuffCooldownTracker();
+
+        // Idle by default
+        var idle = tracker.EvaluateGlobalCastGate(10.0);
+        Check(idle.CanCastNow, "Global cast gate open when idle");
+        CheckEqual(idle.WaitSeconds, 0.0, "Zero wait when idle");
+        CheckEqual(idle.Reason, "", "Blank reason when idle");
+
+        // Server Spell GCD (0x10001DCE) blocks until within 0.05s epsilon, formatted as :0.0 (never :0.1)
+        tracker.UpdateGlobalCastState(
+            serverSpellGcdExpiry: 1001.0,
+            serverActionGcdExpiry: 0.0,
+            serverNow: 1000.0,
+            spellCastStage: 0,
+            actionEffectStage: 0,
+            progressActive: false,
+            monotonicNow: 10.0);
+        var spellGcdBlocked = tracker.EvaluateGlobalCastGate(10.4);
+        Check(!spellGcdBlocked.CanCastNow, "Server Spell GCD blocks at +0.4s (0.6s remaining)");
+        Check(Math.Abs(spellGcdBlocked.WaitSeconds - 0.6) < 0.01, "Server Spell GCD wait is ~0.6s");
+        CheckEqual(spellGcdBlocked.Reason, "GCD 0.6s", "Server Spell GCD reason formatted with :0.0");
+        Check(!spellGcdBlocked.Reason.Contains(":0.", StringComparison.Ordinal), "Reason never uses :0.1");
+
+        var spellGcdClear = tracker.EvaluateGlobalCastGate(10.96);
+        Check(spellGcdClear.CanCastNow, "Server Spell GCD clears once remaining <= 0.05s");
+
+        // Server Action GCD (0x10001DCF) blocks independently
+        tracker.Reset();
+        tracker.UpdateGlobalCastState(
+            serverSpellGcdExpiry: 0.0,
+            serverActionGcdExpiry: 2000.8,
+            serverNow: 2000.0,
+            spellCastStage: 0,
+            actionEffectStage: 0,
+            progressActive: false,
+            monotonicNow: 20.0);
+        var actionGcdBlocked = tracker.EvaluateGlobalCastGate(20.2);
+        Check(!actionGcdBlocked.CanCastNow, "Server Action GCD blocks at +0.2s (0.6s remaining)");
+        CheckEqual(actionGcdBlocked.Reason, "GCD 0.6s", "Server Action GCD formats cleanly");
+        Check(tracker.EvaluateGlobalCastGate(20.8).CanCastNow, "Server Action GCD clears at expiry");
+
+        // Spell_CastStage (0x10000B7B): 1=Fire, 2=Charge, 3=ChargeComplete block; 0=NotCasting clears
+        tracker.Reset();
+        foreach (int activeStage in new[] { 1, 2, 3 })
+        {
+            tracker.UpdateGlobalCastState(0.0, 0.0, 0.0, spellCastStage: activeStage, actionEffectStage: 0, progressActive: false, monotonicNow: 30.0);
+            var g = tracker.EvaluateGlobalCastGate(30.0);
+            Check(!g.CanCastNow && g.Reason == "Casting...", $"Spell_CastStage={activeStage} blocks with 'Casting...'");
+            Check(tracker.IsActivelyCasting(30.0), $"IsActivelyCasting true for Spell_CastStage={activeStage}");
+        }
+        tracker.UpdateGlobalCastState(0.0, 0.0, 0.0, spellCastStage: 0, actionEffectStage: 0, progressActive: false, monotonicNow: 30.2);
+        Check(tracker.EvaluateGlobalCastGate(30.2).CanCastNow, "Spell_CastStage=0 clears gate");
+
+        // Action_CurrentEffectStage (0x10001A79): 1,2,4,6,7,8,9 block; 0,3,5 clear
+        tracker.Reset();
+        foreach (int activeEffStage in new[] { 1, 2, 4, 6, 7, 8, 9 })
+        {
+            tracker.UpdateGlobalCastState(0.0, 0.0, 0.0, spellCastStage: 0, actionEffectStage: activeEffStage, progressActive: false, monotonicNow: 40.0);
+            var g = tracker.EvaluateGlobalCastGate(40.0);
+            Check(!g.CanCastNow && g.Reason == "Casting...", $"ActionEffectStage={activeEffStage} blocks with 'Casting...'");
+        }
+        foreach (int idleEffStage in new[] { 0, 3, 5 })
+        {
+            tracker.UpdateGlobalCastState(0.0, 0.0, 0.0, spellCastStage: 0, actionEffectStage: idleEffStage, progressActive: false, monotonicNow: 40.5);
+            Check(tracker.EvaluateGlobalCastGate(40.5).CanCastNow, $"ActionEffectStage={idleEffStage} clears gate");
+        }
+
+        // Progress bar (scrolls/clickies/shrines) blocks while active, clears on stop, AND auto-clears at 10.0s safety cap
+        tracker.Reset();
+        tracker.UpdateGlobalCastState(0.0, 0.0, 0.0, 0, 0, progressActive: true, monotonicNow: 50.0);
+        Check(!tracker.EvaluateGlobalCastGate(55.0).CanCastNow, "Active progress bar blocks at +5.0s");
+        CheckEqual(tracker.EvaluateGlobalCastGate(55.0).Reason, "Casting...", "Progress bar reason is Casting...");
+        // Missed OnProgressStop: at +10.0s safety cap trips even if progressActive is still reported true!
+        tracker.UpdateGlobalCastState(0.0, 0.0, 0.0, 0, 0, progressActive: true, monotonicNow: 60.0);
+        Check(tracker.EvaluateGlobalCastGate(60.0).CanCastNow, "Progress bar 10.0s safety cap prevents permanent wedge");
+
+        // Local animation delay vs GCD floor
+        tracker.Reset();
+        tracker.RecordGlobalCastStarted(monotonicNow: 70.0, animationDelaySeconds: 1.35, gcdFloorSeconds: 1.0);
+        var animGate = tracker.EvaluateGlobalCastGate(70.45);
+        Check(!animGate.CanCastNow, "Local animation delay blocks at +0.45s");
+        CheckEqual(animGate.Reason, "Animation 0.9s", "Local animation delay reports 'Animation 0.9s'");
+        Check(tracker.EvaluateGlobalCastGate(71.35).CanCastNow, "Local animation delay clears at +1.35s");
+
+        // Single-tap Cast Next with RespectGlobalCooldownOnSingleCast true vs false
+        var engine = new BuffQueueEngine();
+        var buffs = new[]
+        {
+            new BuffDefinition("b1", "Death Ward", BuffCategory.Essential, Hotbar: 1, Slot: 1),
+            new BuffDefinition("b2", "Displacement", BuffCategory.Essential, Hotbar: 1, Slot: 2)
+        };
+        var strictSettings = new Settings
+        {
+            CastAnimationDelaySeconds = 1.35,
+            GlobalCooldownFloorSeconds = 1.0,
+            RespectGlobalCooldownOnSingleCast = true
+        };
+        engine.Evaluate(buffs, Array.Empty<ActiveBuffObservation>(), strictSettings, tracker, false, false, 80.0);
+        engine.RecordCastDispatched("b1", 80.0, strictSettings.PendingCastGraceSeconds, tracker, buffs[0], null,
+            strictSettings.CastAnimationDelaySeconds, strictSettings.GlobalCooldownFloorSeconds);
+        engine.Evaluate(buffs, Array.Empty<ActiveBuffObservation>(), strictSettings, tracker, false, false, 80.4);
+
+        var blockedSingle = engine.SelectNextCastable(null, strictSettings, 80.4);
+        Check(blockedSingle.Item is null, "Single-tap blocked during GCD/animation when RespectGlobalCooldownOnSingleCast=true");
+        Check(blockedSingle.Reason.StartsWith("Waiting on ", StringComparison.Ordinal), $"Single-tap reason starts with 'Waiting on ', got '{blockedSingle.Reason}'");
+
+        var bypassSettings = strictSettings.Copy();
+        bypassSettings.RespectGlobalCooldownOnSingleCast = false;
+        var bypassedSingle = engine.SelectNextCastable(null, bypassSettings, 80.4);
+        CheckEqual(bypassedSingle.Item?.Status.Definition.Id, "b2", "Single-tap bypasses global gate when RespectGlobalCooldownOnSingleCast=false");
+    }
+
+    private static void RunCastSequenceTests()
+    {
+        var settings = new Settings
+        {
+            CastAnimationDelaySeconds = 1.35,
+            GlobalCooldownFloorSeconds = 1.0,
+            PendingCastGraceSeconds = 2.2,
+            PreFightWindowSeconds = 30.0
+        };
+        var engine = new BuffQueueEngine();
+        var cooldowns = new BuffCooldownTracker();
+
+        var buffs = new[]
+        {
+            new BuffDefinition("b1", "Death Ward", BuffCategory.Essential, Hotbar: 1, Slot: 1),
+            new BuffDefinition("b2", "Scroll of Protection", BuffCategory.Essential, Hotbar: 1, Slot: 2, CastAnimationOverrideSeconds: 2.0),
+            new BuffDefinition("b3", "Haste", BuffCategory.Optional, Hotbar: 1, Slot: 3),
+            new BuffDefinition("b4", "Tenser's Transformation", BuffCategory.PreFight, Hotbar: 1, Slot: 4)
+        };
+
+        // 1. Paced CastAll across 3 buffs (2 Essential + 1 Optional) waiting on GCD + per-buff animation between each
+        var active = new List<ActiveBuffObservation>();
+        engine.Evaluate(buffs, active, settings, cooldowns, false, false, 100.0);
+        var (started, startMsg) = engine.StartOrToggleCastSequence(null, 100.0, settings);
+        Check(started && engine.IsCastSequenceActive, "StartOrToggleCastSequence activates CastAll");
+        Check(startMsg.Contains("Cast All", StringComparison.OrdinalIgnoreCase), "Start message mentions Cast All");
+
+        // Step 1 at t=100.0 -> immediately emits b1 (Death Ward)
+        var snap0 = engine.Evaluate(buffs, active, settings, cooldowns, false, false, 100.0);
+        Check(snap0.CastSequence is { Active: true }, "Snapshot exposes active CastSequenceState");
+        Check(engine.TryStepCastSequence(settings, 100.0, out var step1, out var comp1) && step1 is not null && comp1 is null, "Step 1 emits Buff #1");
+        CheckEqual(step1!.Status.Definition.Id, "b1", "Buff #1 is Death Ward");
+        engine.RecordCastDispatched("b1", 100.0, BuffQueueEngine.ResolveEffectivePendingCastGrace(buffs[0], settings),
+            cooldowns, buffs[0], null, settings.CastAnimationDelaySeconds, settings.GlobalCooldownFloorSeconds);
+
+        // At t=100.8 (still inside 1.35s animation delay): gate blocks Buff #2!
+        var snapMid1 = engine.Evaluate(buffs, active, settings, cooldowns, false, false, 100.8);
+        Check(snapMid1.CastSequence is { Active: true, CastCount: 1 }, "CastCount incremented to 1");
+        Check(snapMid1.GlobalCooldownRemainingSeconds > 0.4, "Snapshot exposes remaining GCD/animation");
+        Check(!engine.TryStepCastSequence(settings, 100.8, out var blockedMid1, out var compMid1) && blockedMid1 is null && compMid1 is null,
+            "CastAll waits while Buff #1 animation/GCD is active");
+
+        // At t=101.4 (past 1.35s animation & 1.0s GCD, while b1 still in 2.2s pending grace!): emits Buff #2 (scroll with 2.0s override!)
+        engine.Evaluate(buffs, active, settings, cooldowns, false, false, 101.4);
+        Check(engine.TryStepCastSequence(settings, 101.4, out var step2, out _) && step2 is not null, "Step 2 emits Buff #2 after Buff #1 animation clears");
+        CheckEqual(step2!.Status.Definition.Id, "b2", "Buff #2 is Scroll of Protection");
+        double b2Grace = BuffQueueEngine.ResolveEffectivePendingCastGrace(buffs[1], settings);
+        CheckEqual(b2Grace, 2.5, "Effective pending grace for 2.0s anim override is max(2.2, 2.0 + 0.5) = 2.5s");
+        engine.RecordCastDispatched("b2", 101.4, b2Grace, cooldowns, buffs[1], null,
+            settings.CastAnimationDelaySeconds, settings.GlobalCooldownFloorSeconds);
+
+        // Buff #1 lands; at t=102.9 (+1.5s after b2, still < b2's 2.0s CastAnimationOverrideSeconds!): must STILL wait!
+        active.Add(new ActiveBuffObservation(1, 501, "Death Ward", 600.0, 600.0, false, false));
+        engine.Evaluate(buffs, active, settings, cooldowns, false, false, 102.9);
+        Check(!engine.TryStepCastSequence(settings, 102.9, out var blockedB2Anim, out _) && blockedB2Anim is null,
+            "Per-buff 2.0s CastAnimationOverrideSeconds keeps gate closed at +1.5s");
+
+        // At t=103.5 (+2.1s after b2, past 2.0s anim override while b2 is still protected by 2.5s pending grace!): emits Buff #3 (Haste)
+        engine.Evaluate(buffs, active, settings, cooldowns, false, false, 103.5);
+        Check(engine.TryStepCastSequence(settings, 103.5, out var step3, out _) && step3 is not null, "Step 3 emits Buff #3 (Haste) after 2.0s scroll anim clears");
+        CheckEqual(step3!.Status.Definition.Id, "b3", "Buff #3 is Haste");
+        engine.RecordCastDispatched("b3", 103.5, BuffQueueEngine.ResolveEffectivePendingCastGrace(buffs[2], settings),
+            cooldowns, buffs[2], null, settings.CastAnimationDelaySeconds, settings.GlobalCooldownFloorSeconds);
+
+        // All 3 buffs land -> sequence completes cleanly!
+        active.Add(new ActiveBuffObservation(2, 502, "Scroll of Protection", 300.0, 300.0, false, false));
+        active.Add(new ActiveBuffObservation(3, 503, "Haste", 60.0, 60.0, false, false));
+        engine.Evaluate(buffs, active, settings, cooldowns, false, false, 104.0);
+        Check(!engine.TryStepCastSequence(settings, 104.0, out var stepDone, out var completeMsg) && stepDone is null, "Step returns false on completion");
+        Check(completeMsg is not null && completeMsg.Contains("complete (3 cast)", StringComparison.OrdinalIgnoreCase),
+            $"Completion message reports 3 cast, got '{completeMsg}'");
+        Check(!engine.IsCastSequenceActive, "Sequence auto-deactivates on completion");
+
+        // 2. Category filtering (Optional only) + toggle-to-cancel
+        active.Clear();
+        cooldowns.Reset();
+        engine.Evaluate(buffs, active, settings, cooldowns, false, false, 200.0);
+        var (optStarted, _) = engine.StartOrToggleCastSequence(BuffCategory.Optional, 200.0, settings);
+        Check(optStarted, "CastAll Optional starts");
+        engine.Evaluate(buffs, active, settings, cooldowns, false, false, 200.0);
+        Check(engine.TryStepCastSequence(settings, 200.0, out var optItem, out _) && optItem!.Status.Definition.Id == "b3",
+            "CastAll Optional skips Essential buffs and selects Haste");
+        // Pressing same scope again toggles/cancels cleanly!
+        var (toggledOff, toggleMsg) = engine.StartOrToggleCastSequence(BuffCategory.Optional, 200.2, settings);
+        Check(!toggledOff && !engine.IsCastSequenceActive && toggleMsg.Contains("cancelled", StringComparison.OrdinalIgnoreCase),
+            "Pressing same CastAll scope toggles/cancels cleanly");
+
+        // 3. CastAll PreFight automatically arms PreFight window!
+        Check(!engine.IsPreFightArmed(210.0), "PreFight initially unarmed");
+        var (prepStarted, _) = engine.StartOrToggleCastSequence(BuffCategory.PreFight, 210.0, settings);
+        Check(prepStarted && engine.IsPreFightArmed(210.0), "Starting CastAll PreFight auto-arms PreFight window");
+        engine.Evaluate(buffs, active, settings, cooldowns, false, false, 210.0);
+        Check(engine.TryStepCastSequence(settings, 210.0, out var prepItem, out _) && prepItem!.Status.Definition.Id == "b4",
+            "CastAll PreFight emits Tenser's Transformation");
+        engine.CancelCastSequence("Done");
+
+        // 4. Town / Death / PluginDisabled auto-cancel
+        engine.StartOrToggleCastSequence(null, 220.0, settings);
+        var snapTown = engine.Evaluate(buffs, active, settings, cooldowns, inTown: true, isDead: false, 220.5);
+        Check(!engine.IsCastSequenceActive && snapTown.CastSequence is null, "Entering town auto-cancels CastSequence");
+        Check(!engine.TryStepCastSequence(settings, 220.5, out _, out var townStopMsg) && townStopMsg is not null && townStopMsg.Contains("In Town", StringComparison.OrdinalIgnoreCase),
+            "Town auto-cancel emits clear stop message");
+
+        engine.Evaluate(buffs, active, settings, cooldowns, inTown: false, isDead: false, 221.0);
+        engine.StartOrToggleCastSequence(null, 221.0, settings);
+        var snapDead = engine.Evaluate(buffs, active, settings, cooldowns, inTown: false, isDead: true, 221.5);
+        Check(!engine.IsCastSequenceActive && snapDead.CastSequence is null, "Dying auto-cancels CastSequence");
+
+        engine.Evaluate(buffs, active, settings, cooldowns, inTown: false, isDead: false, 222.0);
+        engine.StartOrToggleCastSequence(null, 222.0, settings);
+        var disabledSettings = settings.Copy();
+        disabledSettings.PluginEnabled = false;
+        var snapDisabled = engine.Evaluate(buffs, active, disabledSettings, cooldowns, false, false, 222.5);
+        Check(!engine.IsCastSequenceActive && snapDisabled.CastSequence is null, "Disabling plugin auto-cancels CastSequence");
+
+        // 5. 10.0s stall auto-stop when all remaining buffs are blocked by long personal cooldowns / 0 charges / low SP
+        var blockedBuffs = new[]
+        {
+            new BuffDefinition("long-cd", "Long CD Buff", BuffCategory.Essential, Hotbar: 1, Slot: 1, CooldownOverrideSeconds: 120.0)
+        };
+        cooldowns.Reset();
+        cooldowns.RecordLocalCooldown(1, 1, 0u, 120.0, 300.0);
+        engine.Evaluate(blockedBuffs, Array.Empty<ActiveBuffObservation>(), settings, cooldowns, false, false, 300.0);
+        engine.StartOrToggleCastSequence(BuffCategory.Essential, 300.0, settings);
+        engine.Evaluate(blockedBuffs, Array.Empty<ActiveBuffObservation>(), settings, cooldowns, false, false, 300.0);
+        // At t=300.0 -> starts stall timer, still active
+        Check(!engine.TryStepCastSequence(settings, 300.0, out _, out var stallMsg0) && stallMsg0 is null && engine.IsCastSequenceActive,
+            "Blocked sequence remains active before 10s stall timeout");
+        // At t=309.5 -> still waiting (< 10.0s)
+        engine.Evaluate(blockedBuffs, Array.Empty<ActiveBuffObservation>(), settings, cooldowns, false, false, 309.5);
+        Check(!engine.TryStepCastSequence(settings, 309.5, out _, out var stallMsg9) && stallMsg9 is null && engine.IsCastSequenceActive,
+            "Blocked sequence still active at 9.5s");
+        // At t=310.1 -> >= 10.0s stall -> auto-stops!
+        engine.Evaluate(blockedBuffs, Array.Empty<ActiveBuffObservation>(), settings, cooldowns, false, false, 310.1);
+        Check(!engine.TryStepCastSequence(settings, 310.1, out _, out var stallMsg10) && !engine.IsCastSequenceActive,
+            "Blocked sequence auto-stops after 10.0s stall timeout");
+        Check(stallMsg10 is not null && stallMsg10.Contains("Cooldown", StringComparison.OrdinalIgnoreCase),
+            $"Stall stop message explains block reason, got '{stallMsg10}'");
+
+        // 6. Addendum #219: 0.5s retry-until-DH-confirms loop (Attempts #1 & #2 unconfirmed -> #3 confirmed -> advances to #2)
+        var retrySettings = new Settings
+        {
+            CastAnimationDelaySeconds = 1.25,
+            GlobalCooldownFloorSeconds = 1.0,
+            CastRetryIntervalSeconds = 0.5,
+            MaxRetriesPerBuff = 10,
+            PendingCastGraceSeconds = 2.2,
+            UnifiedHotkeyIncludesOptional = false // CastAll MUST still cast Optional!
+        };
+        var retryEngine = new BuffQueueEngine();
+        var retryCooldowns = new BuffCooldownTracker();
+        var retryBuffs = new[]
+        {
+            new BuffDefinition("r1", "Death Ward", BuffCategory.Essential, Hotbar: 1, Slot: 1),
+            new BuffDefinition("r2", "Haste", BuffCategory.Optional, Hotbar: 1, Slot: 2)
+        };
+        var retryActive = new List<ActiveBuffObservation>();
+        retryEngine.Evaluate(retryBuffs, retryActive, retrySettings, retryCooldowns, false, false, 400.0);
+        retryEngine.StartOrToggleCastSequence(null, 400.0, retrySettings);
+
+        // Attempt #1 at t=400.0 (unconfirmed -> MUST NOT mark PendingCast or advance to r2!)
+        Check(retryEngine.TryStepCastSequence(retrySettings, 400.0, out var att1, out _) && att1!.Status.Definition.Id == "r1",
+            "Retry loop attempt #1 targets r1");
+        retryEngine.RecordSequenceAttemptDispatched("r1", 400.0, retryCooldowns);
+        var snapAtt1 = retryEngine.Evaluate(retryBuffs, retryActive, retrySettings, retryCooldowns, false, false, 400.2);
+        CheckEqual(snapAtt1.AllStatuses.Single(s => s.Definition.Id == "r1").State, BuffStateKind.Missing,
+            "Unconfirmed attempt #1 must NOT prematurely mark r1 as PendingCast");
+        Check(!retryEngine.TryStepCastSequence(retrySettings, 400.2, out _, out _),
+            "Within 0.5s retry interval, does not spam attempt #2 yet");
+
+        // Attempt #2 at t=400.5 (still targets r1!)
+        retryEngine.Evaluate(retryBuffs, retryActive, retrySettings, retryCooldowns, false, false, 400.5);
+        Check(retryEngine.TryStepCastSequence(retrySettings, 400.5, out var att2, out _) && att2!.Status.Definition.Id == "r1",
+            "Retry loop attempt #2 at +0.5s keeps targeting r1");
+        retryEngine.RecordSequenceAttemptDispatched("r1", 400.5, retryCooldowns);
+
+        // Attempt #3 at t=401.0 -> DH confirms r1 clicked -> enters PendingCast + GCD/animation gate!
+        retryEngine.Evaluate(retryBuffs, retryActive, retrySettings, retryCooldowns, false, false, 401.0);
+        Check(retryEngine.TryStepCastSequence(retrySettings, 401.0, out var att3, out _) && att3!.Status.Definition.Id == "r1",
+            "Retry loop attempt #3 at +1.0s still targets r1");
+        retryEngine.RecordSequenceAttemptDispatched("r1", 401.0, retryCooldowns);
+        Check(retryEngine.ConfirmSequenceAttemptClicked("r1", 401.05, retrySettings, retryCooldowns, retryBuffs[0]),
+            "ConfirmSequenceAttemptClicked confirms r1");
+        var snapConfirmed = retryEngine.Evaluate(retryBuffs, retryActive, retrySettings, retryCooldowns, false, false, 401.2);
+        CheckEqual(snapConfirmed.AllStatuses.Single(s => s.Definition.Id == "r1").State, BuffStateKind.PendingCast,
+            "Confirmed r1 enters PendingCast");
+        Check(!retryEngine.TryStepCastSequence(retrySettings, 401.5, out _, out _),
+            "Post-confirm animation/GCD gate holds before advancing to r2");
+
+        // At t=402.4 (past 1.25s anim delay while r1 still in 2.2s PendingCast): advances to Optional r2 even though UnifiedHotkeyIncludesOptional=false!
+        retryEngine.Evaluate(retryBuffs, retryActive, retrySettings, retryCooldowns, false, false, 402.4);
+        Check(retryEngine.TryStepCastSequence(retrySettings, 402.4, out var attR2, out _) && attR2!.Status.Definition.Id == "r2",
+            "CastAll advances to Optional r2 even when UnifiedHotkeyIncludesOptional=false");
+        retryEngine.RecordSequenceAttemptDispatched("r2", 402.4, retryCooldowns);
+        // Simulate r1's click having been swallowed (never landed after 2.2s PendingCast expires) while r2 lands Active!
+        retryActive.Add(new ActiveBuffObservation(2, 602, "Haste", 60.0, 60.0, false, false));
+        retryEngine.Evaluate(retryBuffs, retryActive, retrySettings, retryCooldowns, false, false, 404.0);
+        // r1 re-entered Missing & Ready -> sequence automatically retries r1 until it lands!
+        Check(retryEngine.TryStepCastSequence(retrySettings, 404.0, out var retrySwallowed, out _) && retrySwallowed!.Status.Definition.Id == "r1",
+            "Swallowed click on r1 re-queues after PendingCast expires and sequence retries r1");
+        retryEngine.RecordSequenceAttemptDispatched("r1", 404.0, retryCooldowns);
+        retryActive.Add(new ActiveBuffObservation(1, 601, "Death Ward", 600.0, 600.0, false, false));
+        retryEngine.Evaluate(retryBuffs, retryActive, retrySettings, retryCooldowns, false, false, 404.2);
+        Check(!retryEngine.TryStepCastSequence(retrySettings, 405.6, out _, out var retryDoneMsg) && retryDoneMsg is not null && !retryEngine.IsCastSequenceActive,
+            "Sequence completes cleanly once retried r1 lands");
+
+        // 7. Addendum #219: MaxRetriesPerBuff skips unresponsive buff cleanly and casts Buff #2!
+        var capSettings = retrySettings.Copy();
+        capSettings.MaxRetriesPerBuff = 3; // cap at 3 tries for concise deterministic check
+        var capEngine = new BuffQueueEngine();
+        var capCooldowns = new BuffCooldownTracker();
+        capEngine.Evaluate(retryBuffs, Array.Empty<ActiveBuffObservation>(), capSettings, capCooldowns, false, false, 500.0);
+        capEngine.StartOrToggleCastSequence(null, 500.0, capSettings);
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            double ts = 500.0 + attempt * 0.5;
+            capEngine.Evaluate(retryBuffs, Array.Empty<ActiveBuffObservation>(), capSettings, capCooldowns, false, false, ts);
+            Check(capEngine.TryStepCastSequence(capSettings, ts, out var tryR1, out _) && tryR1!.Status.Definition.Id == "r1",
+                $"Cap test attempt {attempt + 1} targets r1");
+            capEngine.RecordSequenceAttemptDispatched("r1", ts, capCooldowns);
+        }
+        // At +1.5s (after 3 unconfirmed tries == MaxRetriesPerBuff): r1 is skipped and r2 is emitted!
+        capEngine.Evaluate(retryBuffs, Array.Empty<ActiveBuffObservation>(), capSettings, capCooldowns, false, false, 501.5);
+        Check(capEngine.TryStepCastSequence(capSettings, 501.5, out var nextAfterSkip, out _) && nextAfterSkip!.Status.Definition.Id == "r2",
+            "Unresponsive buff skipped after MaxRetriesPerBuff and sequence advances to Buff #2");
+        Check(capEngine.SkippedSequenceBuffIds.Contains("r1"), "r1 recorded in SkippedSequenceBuffIds");
+        Check(capEngine.LastSequenceNote is not null && capEngine.LastSequenceNote.Contains("Skipped Death Ward", StringComparison.OrdinalIgnoreCase),
+            $"Skip note populated: '{capEngine.LastSequenceNote}'");
+
+        // 8. Audit #224 regression: SetProgressBarActive(true/false) MUST preserve hydrated server GCD & cast stages
+        var progTracker = new BuffCooldownTracker();
+        progTracker.UpdateGlobalCastState(
+            serverSpellGcdExpiry: 2001.2,
+            serverActionGcdExpiry: 2000.9,
+            serverNow: 2000.0,
+            spellCastStage: 2,
+            actionEffectStage: 4,
+            progressActive: false,
+            monotonicNow: 600.0);
+        progTracker.SetProgressBarActive(true, 600.05);
+        Check(progTracker.IsActivelyCasting(600.05), "SetProgressBarActive(true) keeps IsActivelyCasting=true");
+        Check(progTracker.GetGlobalCooldownRemaining(600.05) > 1.0,
+            $"SetProgressBarActive(true) preserves hydrated server Spell GCD, got {progTracker.GetGlobalCooldownRemaining(600.05):0.00}s");
+        progTracker.SetProgressBarActive(false, 600.10);
+        Check(progTracker.IsActivelyCasting(600.10),
+            "SetProgressBarActive(false) preserves hydrated Spell_CastStage=2 / Action_CurrentEffectStage=4");
+        Check(progTracker.GetGlobalCooldownRemaining(600.10) > 1.0,
+            $"SetProgressBarActive(false) preserves hydrated server Spell GCD, got {progTracker.GetGlobalCooldownRemaining(600.10):0.00}s");
+        var gateAfterProgStop = progTracker.EvaluateGlobalCastGate(600.10);
+        Check(!gateAfterProgStop.CanCastNow, "Global cast gate stays closed after SetProgressBarActive(false) while server stage/GCD active");
+
+        // Progress bar safety cap (10.0s) still enforced when server stages are cleared
+        var capProgTracker = new BuffCooldownTracker();
+        capProgTracker.SetProgressBarActive(true, 700.0);
+        Check(capProgTracker.IsActivelyCasting(705.0), "SetProgressBarActive(true) active within 10s cap");
+        capProgTracker.SetProgressBarActive(true, 710.1);
+        Check(!capProgTracker.IsActivelyCasting(710.1), "SetProgressBarActive(true) auto-clears at 10.0s safety cap");
+
+        // 9. Audit #224 regression: All buffs active completion string is "All buffs active." (never "All all buffs active.")
+        var allActiveEngine = new BuffQueueEngine();
+        var allActiveCooldowns = new BuffCooldownTracker();
+        var allActiveObs = new[]
+        {
+            new ActiveBuffObservation(1, 601, "Death Ward", 600.0, 600.0, false, false),
+            new ActiveBuffObservation(2, 602, "Haste", 60.0, 60.0, false, false)
+        };
+        allActiveEngine.Evaluate(retryBuffs, allActiveObs, retrySettings, allActiveCooldowns, false, false, 800.0);
+        allActiveEngine.StartOrToggleCastSequence(null, 800.0, retrySettings);
+        Check(!allActiveEngine.TryStepCastSequence(retrySettings, 800.0, out _, out var allActiveMsg) && !allActiveEngine.IsCastSequenceActive,
+            "All-active CastAll completes immediately");
+        CheckEqual(allActiveMsg, "All buffs active.", "Unfiltered completion message must be 'All buffs active.' (never 'All all buffs active.')");
+
+        allActiveEngine.StartOrToggleCastSequence(BuffCategory.Essential, 801.0, retrySettings);
+        Check(!allActiveEngine.TryStepCastSequence(retrySettings, 801.0, out _, out var coreActiveMsg) && !allActiveEngine.IsCastSequenceActive,
+            "All-active Core-filtered CastAll completes immediately");
+        CheckEqual(coreActiveMsg, "All core buffs active.", "Filtered Core completion message stays 'All core buffs active.'");
+    }
+
+    private static void RunExtendMetamagicTests()
+    {
+        // 1. BuffExtendMode display/short helpers and TryParse
+        CheckEqual(BuffExtendMode.Standard.ShortLabel(), "Std", "Standard short label");
+        CheckEqual(BuffExtendMode.AlwaysOn.ShortLabel(), "On", "AlwaysOn short label");
+        CheckEqual(BuffExtendMode.AlwaysOff.ShortLabel(), "Off", "AlwaysOff short label");
+        CheckEqual(BuffExtendMode.Standard.DisplayName(), "Standard (Global)", "Standard display name");
+        CheckEqual(BuffExtendMode.AlwaysOn.DisplayName(), "Always On", "AlwaysOn display name");
+        CheckEqual(BuffExtendMode.AlwaysOff.DisplayName(), "Always Off", "AlwaysOff display name");
+
+        Check(BuffExtendModeExtensions.TryParse("std", out var mStd) && mStd == BuffExtendMode.Standard, "TryParse 'std'");
+        Check(BuffExtendModeExtensions.TryParse("Standard", out var mStd2) && mStd2 == BuffExtendMode.Standard, "TryParse 'Standard'");
+        Check(BuffExtendModeExtensions.TryParse("on", out var mOn) && mOn == BuffExtendMode.AlwaysOn, "TryParse 'on'");
+        Check(BuffExtendModeExtensions.TryParse("AlwaysOn", out var mOn2) && mOn2 == BuffExtendMode.AlwaysOn, "TryParse 'AlwaysOn'");
+        Check(BuffExtendModeExtensions.TryParse("off", out var mOff) && mOff == BuffExtendMode.AlwaysOff, "TryParse 'off'");
+        Check(BuffExtendModeExtensions.TryParse("always-off", out var mOff2) && mOff2 == BuffExtendMode.AlwaysOff, "TryParse 'always-off'");
+        Check(!BuffExtendModeExtensions.TryParse("maybe", out _), "TryParse rejects unknown token");
+        Check(!BuffExtendModeExtensions.TryParse("", out _), "TryParse rejects empty token");
+
+        // 2. BuffDefinition.Normalize() clamping & DeepCopy() preservation
+        var invalidExtend = new BuffDefinition("haste", "Haste", Hotbar: 1, Slot: 2, ExtendMode: (BuffExtendMode)99).Normalize();
+        CheckEqual(invalidExtend.ExtendMode, BuffExtendMode.Standard, "Invalid BuffExtendMode clamps to Standard");
+
+        var onCopy = new BuffDefinition("haste", "Haste", Hotbar: 1, Slot: 2, ExtendMode: BuffExtendMode.AlwaysOn).DeepCopy();
+        CheckEqual(onCopy.ExtendMode, BuffExtendMode.AlwaysOn, "DeepCopy preserves AlwaysOn");
+
+        var offCopy = new BuffDefinition("blur", "Blur", Hotbar: 1, Slot: 3, ExtendMode: BuffExtendMode.AlwaysOff).DeepCopy();
+        CheckEqual(offCopy.ExtendMode, BuffExtendMode.AlwaysOff, "DeepCopy preserves AlwaysOff");
+
+        // 3. v1.0.1 JSON backwards-compatibility (no ExtendMode field) + v1.1.0 round-trip
+        string tmpDir = Path.Combine(Path.GetTempPath(), "bb-extend-json-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new SettingsStore(tmpDir);
+            string legacyJson = """
+            {
+              "PluginEnabled": true,
+              "Buffs": [
+                {
+                  "Id": "haste",
+                  "DisplayName": "Haste",
+                  "Category": "Optional",
+                  "Hotbar": 1,
+                  "Slot": 3,
+                  "ActionDid": 0,
+                  "EffectDids": [501],
+                  "EarlyRefreshSeconds": 10.0,
+                  "CooldownOverrideSeconds": 0.0,
+                  "Enabled": true
+                }
+              ]
+            }
+            """;
+            File.WriteAllText(store.ConfigPath, legacyJson);
+            Settings loadedLegacy = store.Load();
+            CheckEqual(loadedLegacy.Buffs.Length, 1, "Legacy v1.0.1 JSON loads 1 buff");
+            CheckEqual(loadedLegacy.Buffs[0].ExtendMode, BuffExtendMode.Standard, "Legacy v1.0.1 JSON defaults ExtendMode to Standard");
+
+            loadedLegacy.Buffs =
+            [
+                loadedLegacy.Buffs[0] with { ExtendMode = BuffExtendMode.AlwaysOn },
+                new BuffDefinition("dw", "Death Ward", BuffCategory.Essential, Hotbar: 1, Slot: 1, ExtendMode: BuffExtendMode.AlwaysOff)
+            ];
+            store.Save(loadedLegacy);
+            Settings reloaded = store.Load();
+            CheckEqual(reloaded.Buffs[0].ExtendMode, BuffExtendMode.AlwaysOn, "Round-trip preserves AlwaysOn");
+            CheckEqual(reloaded.Buffs[1].ExtendMode, BuffExtendMode.AlwaysOff, "Round-trip preserves AlwaysOff");
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
+
+        // 4. MetamagicHelper.ComputeHotbarMetamagicsForExtend preserves Quicken (0x0010) & Maximize (0x0008) and guarantees (on & off) == 0
+        const ushort quicken = 0x0010;
+        const ushort maximize = 0x0008;
+        const ushort extend = MetamagicHelper.MetamagicExtendMask;
+        CheckEqual(extend, (ushort)0x0001, "MetamagicExtendMask == 0x0001");
+
+        var (on1, off1) = MetamagicHelper.ComputeHotbarMetamagicsForExtend(quicken, extend, BuffExtendMode.AlwaysOn);
+        CheckEqual(on1, (ushort)(quicken | extend), "AlwaysOn sets Extend bit while preserving Quicken 0x0010");
+        CheckEqual(off1, (ushort)0x0000, "AlwaysOn clears Extend off bit");
+        CheckEqual((ushort)(on1 & off1), (ushort)0, "(on & off) == 0 for AlwaysOn");
+
+        var (on2, off2) = MetamagicHelper.ComputeHotbarMetamagicsForExtend((ushort)(quicken | extend), maximize, BuffExtendMode.AlwaysOff);
+        CheckEqual(on2, quicken, "AlwaysOff clears Extend on bit while preserving Quicken 0x0010");
+        CheckEqual(off2, (ushort)(maximize | extend), "AlwaysOff sets Extend off bit while preserving Maximize 0x0008");
+        CheckEqual((ushort)(on2 & off2), (ushort)0, "(on & off) == 0 for AlwaysOff");
+
+        var (on3, off3) = MetamagicHelper.ComputeHotbarMetamagicsForExtend((ushort)(quicken | extend), maximize, BuffExtendMode.Standard);
+        CheckEqual(on3, quicken, "Standard clears Extend on bit while preserving Quicken 0x0010");
+        CheckEqual(off3, maximize, "Standard preserves Maximize off bit 0x0008");
+        CheckEqual((ushort)(on3 & off3), (ushort)0, "(on & off) == 0 for Standard from AlwaysOn");
+
+        var (on4, off4) = MetamagicHelper.ComputeHotbarMetamagicsForExtend(quicken, (ushort)(maximize | extend), BuffExtendMode.Standard);
+        CheckEqual(on4, quicken, "Standard from AlwaysOff preserves Quicken 0x0010");
+        CheckEqual(off4, maximize, "Standard from AlwaysOff clears Extend off bit while preserving Maximize 0x0008");
+        CheckEqual((ushort)(on4 & off4), (ushort)0, "(on & off) == 0 for Standard from AlwaysOff");
+
+        // Adversarial overlapping bits in input still guarantee disjoint (on & off) == 0
+        var (onOv, offOv) = MetamagicHelper.ComputeHotbarMetamagicsForExtend((ushort)(quicken | maximize), (ushort)(quicken | maximize | extend), BuffExtendMode.AlwaysOn);
+        CheckEqual((ushort)(onOv & offOv), (ushort)0, "Adversarial overlapping bits yield disjoint (on & off) == 0");
+
+        CheckEqual(MetamagicHelper.ReadExtendModeFromHotbar(0x0011, 0x0008), BuffExtendMode.AlwaysOn, "ReadExtendModeFromHotbar AlwaysOn");
+        CheckEqual(MetamagicHelper.ReadExtendModeFromHotbar(0x0010, 0x0009), BuffExtendMode.AlwaysOff, "ReadExtendModeFromHotbar AlwaysOff");
+        CheckEqual(MetamagicHelper.ReadExtendModeFromHotbar(0x0010, 0x0008), BuffExtendMode.Standard, "ReadExtendModeFromHotbar Standard");
+        Check(MetamagicHelper.HotbarMatchesExtendMode(0x0011, 0x0008, BuffExtendMode.AlwaysOn), "HotbarMatchesExtendMode true when disjoint and matching");
+        Check(!MetamagicHelper.HotbarMatchesExtendMode(0x0011, 0x0001, BuffExtendMode.AlwaysOn), "HotbarMatchesExtendMode false when overlapping bits present");
+
+        // 5. BuffQueueEngine.Evaluate propagates CharacterHasExtend onto BuffHudSnapshot
+        var eng = new BuffQueueEngine();
+        var cd = new BuffCooldownTracker();
+        var settings = new Settings();
+        var snapNoExtend = eng.Evaluate([onCopy], Array.Empty<ActiveBuffObservation>(), settings, cd, false, false, 10.0, characterHasExtend: false);
+        Check(!snapNoExtend.CharacterHasExtend, "Snapshot CharacterHasExtend defaults/propagates false");
+        var snapWithExtend = eng.Evaluate([onCopy], Array.Empty<ActiveBuffObservation>(), settings, cd, false, false, 11.0, characterHasExtend: true);
+        Check(snapWithExtend.CharacterHasExtend, "Snapshot CharacterHasExtend propagates true");
+    }
+
+    private static void RunSingleButtonCastAllTests()
+    {
+        // 1. Default SingleButtonCastAll == true, Copy() preserves both states, legacy JSON defaults true
+        var defaults = new Settings();
+        Check(defaults.SingleButtonCastAll, "SingleButtonCastAll defaults to true");
+        Check(defaults.Copy().SingleButtonCastAll, "Settings.Copy preserves SingleButtonCastAll=true");
+
+        defaults.SingleButtonCastAll = false;
+        Check(!defaults.Copy().SingleButtonCastAll, "Settings.Copy preserves SingleButtonCastAll=false");
+
+        string tmpDir = Path.Combine(Path.GetTempPath(), "bb-singlebtn-json-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new SettingsStore(tmpDir);
+            File.WriteAllText(store.ConfigPath, """{"PluginEnabled": true}""");
+            Settings loadedLegacy = store.Load();
+            Check(loadedLegacy.SingleButtonCastAll, "Legacy JSON without SingleButtonCastAll defaults to true");
+
+            loadedLegacy.SingleButtonCastAll = false;
+            store.Save(loadedLegacy);
+            Check(!store.Load().SingleButtonCastAll, "SettingsStore round-trips SingleButtonCastAll=false");
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
+
+        // 2. respectUnifiedScopeSettings=true honors UnifiedHotkeyIncludesOptional and UnifiedHotkeyIncludesPreFightWhenArmed
+        var buffs = new[]
+        {
+            new BuffDefinition("dw", "Death Ward", BuffCategory.Essential, Hotbar: 1, Slot: 1),
+            new BuffDefinition("haste", "Haste", BuffCategory.Optional, Hotbar: 1, Slot: 2),
+            new BuffDefinition("tensers", "Tenser's Transformation", BuffCategory.PreFight, Hotbar: 1, Slot: 3)
+        };
+
+        var scopeSettings = new Settings
+        {
+            SingleButtonCastAll = true,
+            UnifiedHotkeyIncludesOptional = false,
+            UnifiedHotkeyIncludesPreFightWhenArmed = false,
+            CastAnimationDelaySeconds = 0.0,
+            GlobalCooldownFloorSeconds = 0.0
+        };
+
+        var engine = new BuffQueueEngine();
+        var cooldowns = new BuffCooldownTracker();
+        engine.ArmPreFight(100.0, 30.0);
+        engine.Evaluate(buffs, Array.Empty<ActiveBuffObservation>(), scopeSettings, cooldowns, false, false, 100.0);
+
+        var (startedUnified, _) = engine.StartOrToggleCastSequence(null, 100.0, scopeSettings, respectUnifiedScopeSettings: true);
+        Check(startedUnified && engine.IsCastSequenceActive, "Unified single-button sequence starts");
+        Check(engine.TryStepCastSequence(scopeSettings, 100.0, out var firstUnified, out _), "Unified sequence yields Essential buff first");
+        CheckEqual(firstUnified?.Status.Definition.Id, "dw", "First unified buff is Death Ward");
+
+        // Land Death Ward -> Optional & PreFight are excluded by UnifiedHotkeyIncludes* = false, so sequence completes immediately!
+        engine.RecordSequenceAttemptDispatched("dw", 100.0, cooldowns);
+        engine.Evaluate(
+            buffs,
+            [new ActiveBuffObservation(1, 501, "Death Ward", 300.0, 600.0, false, false)],
+            scopeSettings,
+            cooldowns,
+            false,
+            false,
+            100.2);
+        Check(!engine.TryStepCastSequence(scopeSettings, 100.2, out _, out var doneMsg) && !engine.IsCastSequenceActive,
+            "Unified scope sequence completes after Essential when Optional & PreFight unified toggles are false");
+        Check(doneMsg is not null && doneMsg.Contains("1 cast", StringComparison.Ordinal),
+            $"Expected completion message with '1 cast', got '{doneMsg}'");
+
+        // 3. Dedicated CastAll (respectUnifiedScopeSettings=false) STILL casts Optional + armed PreFight even when unified toggles are false
+        var (startedDedicated, _) = engine.StartOrToggleCastSequence(null, 101.0, scopeSettings, respectUnifiedScopeSettings: false);
+        Check(startedDedicated && engine.IsCastSequenceActive, "Dedicated CastAll starts");
+        Check(engine.TryStepCastSequence(scopeSettings, 101.0, out var firstDed, out _), "Dedicated CastAll yields armed PreFight next");
+        CheckEqual(firstDed?.Status.Definition.Id, "tensers", "Dedicated CastAll includes armed PreFight regardless of unified toggle");
+
+        // Land PreFight -> Optional still queued for dedicated CastAll
+        engine.RecordSequenceAttemptDispatched("tensers", 101.0, cooldowns);
+        engine.Evaluate(
+            buffs,
+            [
+                new ActiveBuffObservation(1, 501, "Death Ward", 299.0, 600.0, false, false),
+                new ActiveBuffObservation(2, 502, "Tenser's Transformation", 60.0, 60.0, false, false)
+            ],
+            scopeSettings,
+            cooldowns,
+            false,
+            false,
+            101.2);
+        Check(engine.TryStepCastSequence(scopeSettings, 101.2, out var secondDed, out _), "Dedicated CastAll yields Optional next");
+        CheckEqual(secondDed?.Status.Definition.Id, "haste", "Dedicated CastAll includes Optional regardless of unified toggle");
+
+        // Second call toggles sequence off cleanly
+        var (toggledOff, toggleMsg) = engine.StartOrToggleCastSequence(null, 101.5, scopeSettings, respectUnifiedScopeSettings: true);
+        Check(!toggledOff && !engine.IsCastSequenceActive, "Second press toggles active sequence off cleanly");
+        CheckEqual(toggleMsg, "Cast sequence cancelled.", "Toggle-off message");
+    }
+
+    private static void RunClosestToRefreshAndRadialHudTests()
+    {
+        // 1. AutoHideWhenAllActive defaults to false; empty Buffs=[] still stays hidden; AutoHide=true hides healthy buffs
+        var defaults = new Settings();
+        Check(!defaults.AutoHideWhenAllActive, "AutoHideWhenAllActive defaults to false");
+        CheckEqual((int)HudDisplayStyle.RadialRing, 2, "HudDisplayStyle.RadialRing == 2");
+
+        var engine = new BuffQueueEngine();
+        var cooldowns = new BuffCooldownTracker();
+        var emptySnap = engine.Evaluate(Array.Empty<BuffDefinition>(), Array.Empty<ActiveBuffObservation>(), defaults, cooldowns, false, false, 10.0);
+        Check(!emptySnap.Visible, "Empty Buffs=[] stays hidden even when AutoHideWhenAllActive == false");
+
+        // 2. Closest-to-refresh ranks by smallest (Remaining - EarlyRefresh):
+        //    LongBuff (28s remaining, 600s dur, 25s early refresh -> 3s until refresh)
+        //    beats ShortBuff (20s remaining, 60s dur, 12s early refresh -> 8s until refresh)!
+        var settings = new Settings
+        {
+            AutoHideWhenAllActive = false,
+            HudOpacity = 210,
+            EarlyRefreshSeconds = 12.0,
+            LongBuffEarlyRefreshSeconds = 25.0,
+            ShowOptionalOnHud = true
+        };
+        var buffs = new[]
+        {
+            new BuffDefinition("short-haste", "Haste", BuffCategory.Optional, Hotbar: 1, Slot: 1),
+            new BuffDefinition("long-dw", "Death Ward", BuffCategory.Essential, Hotbar: 1, Slot: 2),
+            new BuffDefinition("prep-tensers", "Tenser's Transformation", BuffCategory.PreFight, Hotbar: 1, Slot: 3)
+        };
+        var healthyEffects = new[]
+        {
+            new ActiveBuffObservation(1, 101, "Haste", 20.0, 60.0, false, false),
+            new ActiveBuffObservation(2, 102, "Death Ward", 28.0, 600.0, false, false),
+            new ActiveBuffObservation(3, 103, "Tenser's Transformation", 15.0, 60.0, false, false) // unarmed PreFight excluded!
+        };
+
+        var healthySnap = engine.Evaluate(buffs, healthyEffects, settings, cooldowns, false, false, 20.0);
+        Check(healthySnap.Visible, "Healthy buffs remain visible when AutoHideWhenAllActive == false");
+        Check(healthySnap.PrimaryItem is null, "No actionable primary item when all visible buffs are healthy");
+
+        var palette = UiThemePalette.For(settings.Theme);
+        var ambientFrame = HudPresentation.Compute(healthySnap, settings);
+        Check(ambientFrame.Visible, "Ambient healthy frame is visible");
+        Check(ambientFrame.IsAmbientHealthy, "Ambient healthy frame sets IsAmbientHealthy = true");
+        CheckEqual(ambientFrame.PrimaryTitle, "Death Ward", "LongBuff at 28s (3s until 25s early refresh) beats ShortBuff at 20s (8s until 12s early refresh)");
+        CheckEqual(ambientFrame.PrimaryTimerText, "28.0s", "PrimaryTimerText formats closest-to-refresh remaining compactly");
+        Check(ambientFrame.ProgressFraction is double pf && Math.Abs(pf - (28.0 / 600.0)) < 1e-6,
+            $"ProgressFraction matches 28/600, got {ambientFrame.ProgressFraction}");
+        int expectedDimOpacity = (int)Math.Round(210 * 0.62);
+        CheckEqual(ambientFrame.OpacityByte, expectedDimOpacity, "Ambient healthy dims OpacityByte to ~62%");
+        CheckEqual(ambientFrame.AccentColorArgb, palette.ActiveAccentArgb, "Ambient healthy uses calm ActiveAccentArgb");
+        CheckEqual(ambientFrame.SecondaryLine, "Next refresh • 3/3 active", "Ambient healthy secondary line shows next refresh & active ratio");
+
+        // AutoHideWhenAllActive == true still hides healthy buffs
+        var autoHideSettings = settings.Copy();
+        autoHideSettings.AutoHideWhenAllActive = true;
+        var autoHiddenSnap = engine.Evaluate(buffs, healthyEffects, autoHideSettings, cooldowns, false, false, 21.0);
+        Check(!autoHiddenSnap.Visible, "AutoHideWhenAllActive == true continues hiding healthy buffs");
+
+        // Stepping into EarlyRefreshSeconds raises full opacity + category accent + IsAmbientHealthy=false
+        var expiringEffects = new[]
+        {
+            new ActiveBuffObservation(1, 101, "Haste", 16.0, 60.0, false, false),
+            new ActiveBuffObservation(2, 102, "Death Ward", 24.0, 600.0, false, false) // <= 25s -> Expiring
+        };
+        var expiringSnap = engine.Evaluate(buffs, expiringEffects, settings, cooldowns, false, false, 24.0);
+        var expiringFrame = HudPresentation.Compute(expiringSnap, settings);
+        Check(!expiringFrame.IsAmbientHealthy, "Expiring buff clears IsAmbientHealthy");
+        CheckEqual(expiringFrame.OpacityByte, 210, "Expiring buff restores full OpacityByte");
+        CheckEqual(expiringFrame.AccentColorArgb, palette.EssentialAccentArgb, "Expiring Essential uses EssentialAccentArgb");
+        Check(expiringFrame.ProgressFraction is double epf && Math.Abs(epf - (24.0 / 600.0)) < 1e-6,
+            $"Expiring ProgressFraction matches 24/600, got {expiringFrame.ProgressFraction}");
+
+        // 3. Missing primary + active Haste sets NextRefreshHint & appends to SecondaryLine
+        var missingDwEffects = new[]
+        {
+            new ActiveBuffObservation(1, 101, "Haste", 24.5, 60.0, false, false)
+        };
+        var missingSnap = engine.Evaluate(buffs, missingDwEffects, settings, cooldowns, false, false, 30.0);
+        var missingFrame = HudPresentation.Compute(missingSnap, settings);
+        Check(!missingFrame.IsAmbientHealthy, "Missing primary is not ambient healthy");
+        CheckEqual(missingFrame.PrimaryTitle, "Death Ward", "Missing primary title is Death Ward");
+        CheckEqual(missingFrame.PrimaryTimerText, "MISS", "Missing primary timer text is MISS");
+        CheckEqual(missingFrame.ProgressFraction, (double?)null, "Missing primary has null ProgressFraction");
+        CheckEqual(missingFrame.NextRefreshHint, "Next: Haste 24.5s", "NextRefreshHint formatted cleanly");
+        Check(missingFrame.SecondaryLine.Contains("Next: Haste 24.5s", StringComparison.Ordinal),
+            $"SecondaryLine contains NextRefreshHint, got '{missingFrame.SecondaryLine}'");
+
+        // 4. Tie-breaker check (equal timeUntilRefresh -> smallest RemainingSeconds, then category priority) + PERM fallback
+        var tieBuffs = new[]
+        {
+            new BuffDefinition("opt-tie", "Opt Tie", BuffCategory.Optional, Hotbar: 1, Slot: 1),
+            new BuffDefinition("ess-tie", "Ess Tie", BuffCategory.Essential, Hotbar: 1, Slot: 2)
+        };
+        var tieEffects = new[]
+        {
+            new ActiveBuffObservation(11, 201, "Opt Tie", 30.0, 60.0, false, false),
+            new ActiveBuffObservation(12, 202, "Ess Tie", 30.0, 60.0, false, false)
+        };
+        var tieSnap = engine.Evaluate(tieBuffs, tieEffects, settings, cooldowns, false, false, 40.0);
+        var tieClosest = HudPresentation.FindClosestRefreshStatus(tieSnap, settings);
+        CheckEqual(tieClosest?.Definition.Id, "ess-tie", "Equal remaining & time-until-refresh breaks tie by Essential > Optional");
+
+        var permOnlyBuff = new[] { new BuffDefinition("perm-ts", "True Seeing", BuffCategory.Essential, Hotbar: 1, Slot: 1) };
+        var permEffects = new[] { new ActiveBuffObservation(13, 203, "True Seeing", null, null, true, false) };
+        var permSnap = engine.Evaluate(permOnlyBuff, permEffects, settings, cooldowns, false, false, 41.0);
+        var permFrame = HudPresentation.Compute(permSnap, settings);
+        Check(permFrame.IsAmbientHealthy, "Permanent-only healthy frame sets IsAmbientHealthy = true");
+        CheckEqual(permFrame.PrimaryTitle, "All Buffs Active", "Permanent-only healthy frame shows 'All Buffs Active'");
+        CheckEqual(permFrame.PrimaryTimerText, "1/1", "Permanent-only healthy frame shows active ratio");
+        CheckEqual(permFrame.ProgressFraction, (double?)null, "Permanent-only healthy frame has null ProgressFraction");
+
+        // 5. Paused buffs (IsPaused == true) are excluded from closest-to-refresh ranking
+        var pausedMixBuffs = new[]
+        {
+            new BuffDefinition("paused-short", "Paused Aura", BuffCategory.Essential, Hotbar: 1, Slot: 1),
+            new BuffDefinition("ticking-haste", "Haste", BuffCategory.Essential, Hotbar: 1, Slot: 2)
+        };
+        var pausedMixEffects = new[]
+        {
+            new ActiveBuffObservation(21, 301, "Paused Aura", 8.0, 60.0, IsPermanent: false, IsPaused: true),
+            new ActiveBuffObservation(22, 302, "Haste", 20.0, 60.0, IsPermanent: false, IsPaused: false)
+        };
+        var pausedMixSnap = engine.Evaluate(pausedMixBuffs, pausedMixEffects, settings, cooldowns, false, false, 45.0);
+        Check(pausedMixSnap.AllStatuses.Single(s => s.Definition.Id == "paused-short").IsPaused, "BuffRuntimeStatus propagates IsPaused = true");
+        Check(!pausedMixSnap.AllStatuses.Single(s => s.Definition.Id == "ticking-haste").IsPaused, "BuffRuntimeStatus propagates IsPaused = false");
+        var pausedMixClosest = HudPresentation.FindClosestRefreshStatus(pausedMixSnap, settings);
+        CheckEqual(pausedMixClosest?.Definition.Id, "ticking-haste", "Paused buff at 8.0s does NOT outrank ticking buff at 20.0s");
+        var pausedMixFrame = HudPresentation.Compute(pausedMixSnap, settings);
+        CheckEqual(pausedMixFrame.PrimaryTitle, "Haste", "Ambient healthy HUD selects ticking buff over paused buff");
+        CheckEqual(pausedMixFrame.PrimaryTimerText, "20.0s", "Ambient healthy HUD formats ticking buff timer");
+
+        var allPausedEffects = new[]
+        {
+            new ActiveBuffObservation(21, 301, "Paused Aura", 8.0, 60.0, IsPermanent: false, IsPaused: true),
+            new ActiveBuffObservation(22, 302, "Haste", 20.0, 60.0, IsPermanent: false, IsPaused: true)
+        };
+        var allPausedSnap = engine.Evaluate(pausedMixBuffs, allPausedEffects, settings, cooldowns, false, false, 46.0);
+        Check(HudPresentation.FindClosestRefreshStatus(allPausedSnap, settings) is null, "FindClosestRefreshStatus returns null when all active buffs are paused");
+        var allPausedFrame = HudPresentation.Compute(allPausedSnap, settings);
+        Check(allPausedFrame.IsAmbientHealthy, "All-paused healthy frame sets IsAmbientHealthy = true");
+        CheckEqual(allPausedFrame.PrimaryTitle, "All Buffs Active", "All-paused healthy frame falls back to 'All Buffs Active'");
+        CheckEqual(allPausedFrame.PrimaryTimerText, "2/2", "All-paused healthy frame shows active ratio");
+        CheckEqual(allPausedFrame.ProgressFraction, (double?)null, "All-paused healthy frame has null ProgressFraction");
+
+        // 6. HudDisplayStyle.RadialRing computes cleanly with 0.000 px slot width jitter & persists via SettingsStore
+        var radialSettings = settings.Copy();
+        radialSettings.HudStyle = HudDisplayStyle.RadialRing;
+        radialSettings.Validate();
+        CheckEqual(radialSettings.HudStyle, HudDisplayStyle.RadialRing, "Settings.Validate preserves HudDisplayStyle.RadialRing");
+
+        double? baselineRadialSlotW = null;
+        foreach (double rem in new[] { 3599.0, 120.0, 59.9, 28.0, 12.0, 4.5, 0.1 })
+        {
+            var obs = new[] { new ActiveBuffObservation(2, 102, "Death Ward", rem, 3600.0, false, false) };
+            var snap = engine.Evaluate(buffs, obs, radialSettings, cooldowns, false, false, 50.0);
+            var rf = HudPresentation.Compute(snap, radialSettings);
+            CheckEqual(rf.Style, HudDisplayStyle.RadialRing, "RadialRing style propagated onto HudRenderFrame");
+            baselineRadialSlotW ??= rf.CountdownSlotWidthPx;
+            CheckEqual(rf.CountdownSlotWidthPx, baselineRadialSlotW.Value, $"RadialRing CountdownSlotWidthPx zero jitter at {rem}s");
         }
     }
 }

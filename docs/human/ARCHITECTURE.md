@@ -10,7 +10,7 @@ BuffBot.sln
 │   ├── Contracts.cs            # Shared: enums, HotkeyBinding/HotkeyMatcher, BuffDefinition, BuffCooldownTracker, snapshots
 │   ├── BuffEffectMatcher.cs    # Shared: exact DID + normalized-name + ablative/permanent effect matching
 │   ├── BuffQueueEngine.cs      # Shared: 3-tier priority queue, 2.2s pending-cast grace, pre-fight window, snooze
-│   ├── HudPresentation.cs      # Shared: CompactPill / ChipStrip layout, zero-jitter TabularMetrics, pulse math
+│   ├── HudPresentation.cs      # Shared: CompactPill / ChipStrip / RadialRing layout, closest-to-refresh timer, zero-jitter TabularMetrics, pulse math
 │   ├── UiThemePalette.cs       # Shared: EberronGold / CannithArcane / FeywildTwilight palettes
 │   ├── Settings.cs             # Shared: Settings schema, validation, SettingsStore (per-character atomic JSON)
 │   ├── BuffBotPlugin.cs        # DH 4 IDdoPlugin entry point
@@ -29,16 +29,18 @@ BuffBot.sln
 
 ## Core Engine Pipeline
 
-1. **Observation**: Each host reads active player effects (`ActiveBuffObservation`), character/server identity, town/death state, SP, server cooldown timers, and charge properties (`0x10002253` / `0x100041BD`).
+1. **Observation**: Each host reads active player effects (`ActiveBuffObservation`), character/server identity, town/death state, SP, server cooldown timers, charge properties (`0x10002253` / `0x100041BD`), live Spell/Action GCD timers (`0x10001DCE` / `0x10001DCF`), casting/effect stages (`0x10000B7B` / `0x10001A79`), progress bar events (`OnProgressStart` / `OnProgressStop`), Extend Spell feat gating (`0x1000203D` / `0x70002EDE` / `0x7000D0F3` / `0x1000204D`), and spell metamagic compatibility (`0x1000204C`).
 2. **Matching (`BuffEffectMatcher`)**: Matches tracked `BuffDefinition` entries against active observations by learned/configured `EffectDids` first, falling back to normalized display-name matching. When `AutoLearnEffectDids` is enabled, newly appearing effects right after a cast are recorded onto the matching buff definition.
-3. **Readiness (`BuffCooldownTracker`)**: Evaluates each buff as `Snoozed`, `PendingCast`, `Unconfigured`, `OnCooldown`, `NoCharges`, `LowSpellPoints`, or `Ready`, combining server timer projection with local cast cooldowns and the `PendingCastGraceSeconds` (`2.2s` default) window.
-4. **Prioritized Queue (`BuffQueueEngine`)**:
+3. **Readiness & Global Cast Gate (`BuffCooldownTracker`)**: Evaluates each buff as `Snoozed`, `PendingCast`, `Unconfigured`, `OnCooldown`, `NoCharges`, `LowSpellPoints`, or `Ready`, combining server timer projection with local cast cooldowns, `PendingCastGraceSeconds` (`2.2s` default), and live GCD/cast-animation pacing (`GlobalCooldownFloorSeconds`, `CastAnimationDelaySeconds`).
+4. **Prioritized Queue & Single-Button Sequential Cast-All (`BuffQueueEngine`)**:
    - Orders actionable buffs by category priority: **Core (`Essential`)** > **Pre-Fight (`PreFight`, when armed)** > **Secondary (`Optional`)**.
    - Within a category, missing buffs precede expiring buffs, ordered by shortest remaining time and configured order.
-   - Multi-buff spam protection: pressing the unified cast hotkey casts the top ready buff, immediately places it in `PendingCast` for `2.2s`, and advances the queue to the next ready buff without double-casting.
+   - Single-Button Sequential Default (`SingleButtonCastAll = true`): `Ctrl+Shift+B` (`CastNextUnifiedHotkey`) and Micro-HUD pill clicks call `StartOrToggleCastAll(category: null, respectUnifiedScopeSettings: true)`, honoring `UnifiedHotkeyIncludesOptional` and `UnifiedHotkeyIncludesPreFightWhenArmed`. Dedicated `CastAllHotkey` / `/bb castall` / `[Cast All]` always casts Core + Secondary (+ armed Pre-Fight). Setting `SingleButtonCastAll = false` (`/bb single off`) switches primary hotkeys and Micro-HUD clicks to 1-buff-per-tap (`RespectGlobalCooldownOnSingleCast`).
+   - Auto-paced `Cast All` / `Cast Category`: retries the current buff every `CastRetryIntervalSeconds` (`0.5s`) up to `MaxRetriesPerBuff` (`10`) until DH confirms execution (`OnHotbarUsage`, `OnRunScript`, `OnProgressStart`, cast stage/GCD/cooldown update, or active effect landing), and hard-stops immediately on any user action (`StopCastAllOnUserAction`) such as movement, attack, unsolicited hotbar click, keypress, town entry, or death.
+   - Per-Buff Extend Spell (`MetamagicHelper` / `BuffExtendMode`): gated strictly on `CharacterHasExtend` and `SupportsExtend` (`0x1000204C`); DH 5 syncs hotbar bit `0x0001` via `SetHotbarShortcut` while preserving Quicken and other metamagics (`(on & off) == 0`), and DH 4 surfaces live `IHotbarSlot.MetamagicsOn`/`MetamagicsOff` status read-only.
 5. **Presentation (`HudPresentation` & `TabularMetrics`)**:
-   - Produces a `BuffHudSnapshot` consumed lock-free by both the DH 4 GDI+ overlay and the DH 5 ImGui overlay.
-   - Supports `CompactPill` and `ChipStrip` styles with `AutoHideWhenAllActive` and fixed-width tabular countdown slots (`0.000 px` horizontal jitter).
+   - Produces a `BuffHudSnapshot` and `HudRenderFrame` (including `ProgressFraction`, `IsAmbientHealthy`, and `NextRefreshHint`) consumed lock-free by both the DH 4 GDI+ overlay and the DH 5 ImGui overlay.
+   - Supports `CompactPill` (with reserved 16px micro-radial arc), `ChipStrip`, and `RadialRing` styles with calm dimmed ambient closest-to-refresh countdown (`AutoHideWhenAllActive = false` default, hiding when `Buffs = []` or `AutoHideWhenAllActive = true`) and fixed-width tabular countdown slots (`0.000 px` horizontal jitter).
 
 ## DH 5 Safety & Threading Invariants
 

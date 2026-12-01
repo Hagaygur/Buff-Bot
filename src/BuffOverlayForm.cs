@@ -2,6 +2,7 @@ using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -14,7 +15,8 @@ public readonly record struct OverlayLayoutMetrics(
     RectangleF TitleRect,
     RectangleF CountdownSlotRect,
     RectangleF SecondaryRect,
-    RectangleF PrepButtonRect);
+    RectangleF PrepButtonRect,
+    RectangleF RingRect = default);
 
 public sealed class BuffOverlayForm : Form
 {
@@ -33,10 +35,12 @@ public sealed class BuffOverlayForm : Form
     private readonly Action _onSnoozePrimary;
     private readonly Action _onTogglePreFight;
     private readonly Action<double, double> _onPositionCommitted;
+    private readonly Action? _onCancelCastAll;
     private readonly int _ownerThreadId = Environment.CurrentManagedThreadId;
 
     private HudRenderFrame _frame;
     private bool _preFightArmed;
+    private bool _castSequenceActive;
     private bool _demoMode;
     private bool _editingPosition;
     private bool _excludeFromCapture = true;
@@ -55,12 +59,14 @@ public sealed class BuffOverlayForm : Form
         Action onCastPrimary,
         Action onSnoozePrimary,
         Action onTogglePreFight,
-        Action<double, double> onPositionCommitted)
+        Action<double, double> onPositionCommitted,
+        Action? onCancelCastAll = null)
     {
         _onCastPrimary = onCastPrimary ?? throw new ArgumentNullException(nameof(onCastPrimary));
         _onSnoozePrimary = onSnoozePrimary ?? throw new ArgumentNullException(nameof(onSnoozePrimary));
         _onTogglePreFight = onTogglePreFight ?? throw new ArgumentNullException(nameof(onTogglePreFight));
         _onPositionCommitted = onPositionCommitted ?? throw new ArgumentNullException(nameof(onPositionCommitted));
+        _onCancelCastAll = onCancelCastAll;
 
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
@@ -125,7 +131,27 @@ public sealed class BuffOverlayForm : Form
         float prepWidth = Math.Max(46f, fontPx * 3.3f);
         float prepHeight = Math.Max(22f, fontPx * 1.55f);
 
-        if (frame.Style == HudDisplayStyle.ChipStrip && frame.Chips.Length > 0)
+        if (frame.Style == HudDisplayStyle.RadialRing)
+        {
+            // RadialRing: deterministic fixed width independent of countdown string length -> 0.000 px jitter.
+            float ringDiameter = Math.Clamp(fontPx * 3.85f, 52f, 64f);
+            float infoWidth = Math.Max(136f, fontPx * 10.2f);
+            float line1Height = Math.Max(18f, fontPx * 1.35f);
+            float line2Height = Math.Max(14f, fontPx * 1.05f);
+
+            int width = (int)Math.Ceiling(AccentBarWidthPx + padX + ringDiameter + 10f + infoWidth + 10f + prepWidth + padX);
+            int height = (int)Math.Ceiling(padY * 2f + ringDiameter);
+
+            var accentRect = new RectangleF(0f, 0f, AccentBarWidthPx, height);
+            var ringRect = new RectangleF(AccentBarWidthPx + padX, (height - ringDiameter) * 0.5f, ringDiameter, ringDiameter);
+            float textBlockY = (height - (line1Height + 3f + line2Height)) * 0.5f;
+            var titleRect = new RectangleF(ringRect.Right + 10f, textBlockY, infoWidth, line1Height);
+            var secondaryRect = new RectangleF(ringRect.Right + 10f, titleRect.Bottom + 3f, infoWidth, line2Height);
+            var prepRect = new RectangleF(titleRect.Right + 10f, (height - prepHeight) * 0.5f, prepWidth, prepHeight);
+
+            return new OverlayLayoutMetrics(width, height, accentRect, titleRect, ringRect, secondaryRect, prepRect, ringRect);
+        }
+        else if (frame.Style == HudDisplayStyle.ChipStrip && frame.Chips.Length > 0)
         {
             int chipCount = Math.Min(frame.Chips.Length, HudPresentation.MaxVisibleChips);
             float chipWidth = Math.Max(110f, fontPx * 6.0f + slotWidth);
@@ -149,21 +175,24 @@ public sealed class BuffOverlayForm : Form
         }
         else
         {
-            // CompactPill: deterministic fixed width independent of countdown string length -> 0 px jitter.
+            // CompactPill: deterministic fixed width with reserved 16px micro-radial slot -> 0.000 px jitter.
             float titleWidth = Math.Max(148f, fontPx * 11.2f);
             float line1Height = Math.Max(18f, fontPx * 1.35f);
             float line2Height = Math.Max(14f, fontPx * 1.05f);
+            float microRingSlot = 16f;
+            float microRingGap = 5f;
 
-            int width = (int)Math.Ceiling(AccentBarWidthPx + padX + titleWidth + 8f + slotWidth + 10f + prepWidth + padX);
+            int width = (int)Math.Ceiling(AccentBarWidthPx + padX + titleWidth + 8f + microRingSlot + microRingGap + slotWidth + 10f + prepWidth + padX);
             int height = (int)Math.Ceiling(padY + line1Height + 3f + line2Height + padY);
 
             var accentRect = new RectangleF(0f, 0f, AccentBarWidthPx, height);
             var titleRect = new RectangleF(AccentBarWidthPx + padX, padY, titleWidth, line1Height);
-            var slotRect = new RectangleF(titleRect.Right + 8f, padY, slotWidth, line1Height);
+            var ringRect = new RectangleF(titleRect.Right + 8f + 2f, padY + (line1Height - 12f) * 0.5f, 12f, 12f);
+            var slotRect = new RectangleF(titleRect.Right + 8f + microRingSlot + microRingGap, padY, slotWidth, line1Height);
             var prepRect = new RectangleF(slotRect.Right + 10f, (height - prepHeight) * 0.5f, prepWidth, prepHeight);
-            var secondaryRect = new RectangleF(AccentBarWidthPx + padX, titleRect.Bottom + 3f, titleWidth + 8f + slotWidth, line2Height);
+            var secondaryRect = new RectangleF(AccentBarWidthPx + padX, titleRect.Bottom + 3f, titleWidth + 8f + microRingSlot + microRingGap + slotWidth, line2Height);
 
-            return new OverlayLayoutMetrics(width, height, accentRect, titleRect, slotRect, secondaryRect, prepRect);
+            return new OverlayLayoutMetrics(width, height, accentRect, titleRect, slotRect, secondaryRect, prepRect, ringRect);
         }
     }
 
@@ -195,6 +224,7 @@ public sealed class BuffOverlayForm : Form
         double punctWidth = fontPx * 0.33;
 
         _preFightArmed = snapshot.PreFightArmed;
+        _castSequenceActive = snapshot.CastSequence is { Active: true };
         _normalizedX = settings.HudX;
         _normalizedY = settings.HudY;
 
@@ -213,7 +243,7 @@ public sealed class BuffOverlayForm : Form
         if (Width != nextLayout.WidthPx || Height != nextLayout.HeightPx)
             Size = new Size(nextLayout.WidthPx, nextLayout.HeightPx);
 
-        double targetOpacity = Math.Clamp(nextFrame.OpacityByte / 255.0, 0.25, 0.98);
+        double targetOpacity = Math.Clamp(nextFrame.OpacityByte / 255.0, 0.20, 0.98);
         if (Math.Abs(Opacity - targetOpacity) > 0.005)
             Opacity = targetOpacity;
 
@@ -271,7 +301,10 @@ public sealed class BuffOverlayForm : Form
         {
             if (_layout.PrepButtonRect.Contains(e.Location))
             {
-                _onTogglePreFight();
+                if (_castSequenceActive && _onCancelCastAll is not null)
+                    _onCancelCastAll();
+                else
+                    _onTogglePreFight();
                 return;
             }
 
@@ -380,7 +413,11 @@ public sealed class BuffOverlayForm : Form
             g.DrawPath(borderPen, bgPath);
         }
 
-        if (_frame.Style == HudDisplayStyle.ChipStrip && _frame.Chips.Length > 0)
+        if (_frame.Style == HudDisplayStyle.RadialRing)
+        {
+            PaintRadialRing(g, primaryText, mutedText, accentColor);
+        }
+        else if (_frame.Style == HudDisplayStyle.ChipStrip && _frame.Chips.Length > 0)
         {
             PaintChipStrip(g, primaryText, mutedText);
         }
@@ -418,8 +455,81 @@ public sealed class BuffOverlayForm : Form
         };
 
         g.DrawString(_frame.PrimaryTitle, titleFont, primaryBrush, _layout.TitleRect, titleFormat);
+
+        // Micro-radial track + clockwise progress arc inside fixed 16px slot (0.000 px jitter).
+        if (_layout.RingRect.Width > 0f && _layout.RingRect.Height > 0f)
+        {
+            using var trackPen = new Pen(Color.FromArgb(90, mutedText), 1.8f);
+            g.DrawEllipse(trackPen, _layout.RingRect);
+
+            if (_frame.ProgressFraction is double frac && double.IsFinite(frac) && frac > 0.001)
+            {
+                float sweep = (float)(360.0 * Math.Clamp(frac, 0.0, 1.0));
+                using var arcPen = new Pen(accentColor, 1.8f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+                g.DrawArc(arcPen, _layout.RingRect, -90f, sweep);
+            }
+        }
+
         g.DrawString(_frame.PrimaryTimerText, timerFont, accentBrush, _layout.CountdownSlotRect, timerFormat);
         g.DrawString(_frame.SecondaryLine, subFont, mutedBrush, _layout.SecondaryRect, titleFormat);
+    }
+
+    private void PaintRadialRing(Graphics g, Color primaryText, Color mutedText, Color accentColor)
+    {
+        int fontPx = Math.Clamp(_frame.FontSizePixels, HudPresentation.MinFontSizePixels, HudPresentation.MaxFontSizePixels);
+        float timerFontPx = Math.Clamp(fontPx * 0.84f, 10f, 20f);
+        float subFontPx = Math.Max(9f, fontPx * 0.78f);
+
+        RectangleF arcRect = RectangleF.Inflate(_layout.RingRect, -2.5f, -2.5f);
+        using (var discBrush = new SolidBrush(Color.FromArgb(140, 0x10, 0x13, 0x19)))
+            g.FillEllipse(discBrush, arcRect);
+
+        using (var trackPen = new Pen(Color.FromArgb(95, mutedText), 3.0f))
+            g.DrawEllipse(trackPen, arcRect);
+
+        if (_frame.ProgressFraction is double frac && double.IsFinite(frac) && frac > 0.001)
+        {
+            float sweep = (float)(360.0 * Math.Clamp(frac, 0.0, 1.0));
+            using var arcPen = new Pen(accentColor, 3.0f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+            g.DrawArc(arcPen, arcRect, -90f, sweep);
+        }
+        else if (!_frame.IsAmbientHealthy)
+        {
+            using var warnPen = new Pen(accentColor, 2.8f);
+            g.DrawEllipse(warnPen, arcRect);
+        }
+
+        using var timerFont = new Font("Consolas", timerFontPx, FontStyle.Bold, GraphicsUnit.Pixel);
+        using var titleFont = new Font("Segoe UI Semibold", fontPx, FontStyle.Bold, GraphicsUnit.Pixel);
+        using var subFont = new Font("Segoe UI", subFontPx, FontStyle.Regular, GraphicsUnit.Pixel);
+        using var primaryBrush = new SolidBrush(primaryText);
+        using var accentBrush = new SolidBrush(accentColor);
+        using var mutedBrush = new SolidBrush(mutedText);
+
+        using var centerFmt = new StringFormat(StringFormatFlags.NoWrap)
+        {
+            Alignment = StringAlignment.Center,
+            LineAlignment = StringAlignment.Center,
+            Trimming = StringTrimming.None
+        };
+        using var leftFmt = new StringFormat(StringFormatFlags.NoWrap)
+        {
+            Trimming = StringTrimming.EllipsisCharacter,
+            LineAlignment = StringAlignment.Center,
+            Alignment = StringAlignment.Near
+        };
+
+        string subtitle = _castSequenceActive
+            ? _frame.SecondaryLine
+            : (!string.IsNullOrEmpty(_frame.NextRefreshHint)
+                ? _frame.NextRefreshHint
+                : (_frame.ExtraQueueCount > 0
+                    ? string.Create(CultureInfo.InvariantCulture, $"+{_frame.ExtraQueueCount} more")
+                    : (_frame.IsAmbientHealthy ? "Next refresh" : _frame.SecondaryLine)));
+
+        g.DrawString(_frame.PrimaryTimerText, timerFont, accentBrush, _layout.RingRect, centerFmt);
+        g.DrawString(_frame.PrimaryTitle, titleFont, primaryBrush, _layout.TitleRect, leftFmt);
+        g.DrawString(subtitle, subFont, mutedBrush, _layout.SecondaryRect, leftFmt);
     }
 
     private void PaintChipStrip(Graphics g, Color primaryText, Color mutedText)
@@ -476,13 +586,15 @@ public sealed class BuffOverlayForm : Form
     private void PaintPrepButton(Graphics g, Color primaryText, Color mutedText, Color accentColor)
     {
         RectangleF r = _layout.PrepButtonRect;
-        Color fill = _preFightArmed
-            ? Color.FromArgb(190, accentColor)
+        bool highlighted = _castSequenceActive || _preFightArmed;
+        Color fill = highlighted
+            ? Color.FromArgb(_castSequenceActive ? 220 : 190, accentColor)
             : _prepHovered
                 ? Color.FromArgb(75, 255, 255, 255)
                 : Color.FromArgb(35, 255, 255, 255);
-        Color border = _preFightArmed ? accentColor : Color.FromArgb(110, mutedText);
-        Color text = _preFightArmed ? Color.FromArgb(0x11, 0x13, 0x18) : primaryText;
+        Color border = highlighted ? accentColor : Color.FromArgb(110, mutedText);
+        Color text = highlighted ? Color.FromArgb(0x11, 0x13, 0x18) : primaryText;
+        string label = _castSequenceActive ? "Stop" : "Prep";
 
         using var path = CreateRoundedRect(r, 4f);
         using var fillBrush = new SolidBrush(fill);
@@ -497,7 +609,7 @@ public sealed class BuffOverlayForm : Form
 
         g.FillPath(fillBrush, path);
         g.DrawPath(pen, path);
-        g.DrawString("Prep", font, textBrush, r, fmt);
+        g.DrawString(label, font, textBrush, r, fmt);
     }
 
     private void ApplyPositionFromNormalized(double nx, double ny)

@@ -127,7 +127,10 @@ public sealed record HudRenderFrame(
     bool ShouldPulseBorder,
     double PulseAlpha,
     double CountdownSlotWidthPx,
-    HudChipView[] Chips);
+    HudChipView[] Chips,
+    double? ProgressFraction = null,
+    bool IsAmbientHealthy = false,
+    string? NextRefreshHint = null);
 
 public static class HudPresentation
 {
@@ -183,6 +186,7 @@ public static class HudPresentation
 
         var visibleQueue = FilterQueueForHud(effective.Queue, settings);
         QueuedBuffItem? primary = SelectHudPrimary(effective.PrimaryItem, visibleQueue);
+        BuffRuntimeStatus? closestActive = FindClosestRefreshStatus(effective, settings);
         string hotkeyHint = settings.CastNextUnifiedHotkey.IsEmpty
             ? ""
             : settings.CastNextUnifiedHotkey.Format();
@@ -191,6 +195,9 @@ public static class HudPresentation
         string primaryTimer;
         string secondaryLine;
         int accentArgb;
+        double? progressFraction = null;
+        bool isAmbientHealthy = false;
+        string? nextRefreshHint = null;
 
         if (primary is not null)
         {
@@ -201,28 +208,84 @@ public static class HudPresentation
                 ? palette.PendingAccentArgb
                 : palette.AccentForCategory(st.Definition.Category);
 
+            if (st.RemainingSeconds is > 0.0
+                && st.DurationSeconds is > 0.0
+                && double.IsFinite(st.RemainingSeconds.Value)
+                && double.IsFinite(st.DurationSeconds.Value))
+            {
+                progressFraction = Math.Clamp(st.RemainingSeconds.Value / st.DurationSeconds.Value, 0.0, 1.0);
+            }
+
             int extra = Math.Max(0, visibleQueue.Count - 1);
             string tag = st.Definition.Category.ShortTag();
             string castHint = string.IsNullOrEmpty(hotkeyHint) ? st.Definition.FormatCastSource() : hotkeyHint;
             secondaryLine = extra > 0
                 ? string.Create(CultureInfo.InvariantCulture, $"{tag}  +{extra} more  [{castHint}]")
                 : string.Create(CultureInfo.InvariantCulture, $"{tag}  {primary.ReasonText}  [{castHint}]");
+
+            if (st.State == BuffStateKind.Missing && closestActive is not null)
+            {
+                nextRefreshHint = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Next: {closestActive.Definition.DisplayName} {TabularMetrics.FormatRemainingCompact(closestActive.RemainingSeconds)}");
+                secondaryLine = string.IsNullOrEmpty(secondaryLine)
+                    ? nextRefreshHint
+                    : secondaryLine + " • " + nextRefreshHint;
+            }
         }
         else
         {
-            primaryTitle = "All Buffs Active";
-            primaryTimer = string.Create(CultureInfo.InvariantCulture, $"{effective.ActiveCount}/{effective.TotalEnabledCount}");
-            secondaryLine = effective.StatusLine;
+            isAmbientHealthy = true;
             accentArgb = palette.ActiveAccentArgb;
+
+            if (closestActive is not null)
+            {
+                primaryTitle = closestActive.Definition.DisplayName;
+                primaryTimer = TabularMetrics.FormatRemainingCompact(closestActive.RemainingSeconds);
+                if (closestActive.DurationSeconds is > 0.0 && double.IsFinite(closestActive.DurationSeconds.Value))
+                {
+                    progressFraction = Math.Clamp(
+                        closestActive.RemainingSeconds!.Value / closestActive.DurationSeconds.Value,
+                        0.0,
+                        1.0);
+                }
+                secondaryLine = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Next refresh • {effective.ActiveCount}/{effective.TotalEnabledCount} active");
+            }
+            else
+            {
+                primaryTitle = "All Buffs Active";
+                primaryTimer = string.Create(CultureInfo.InvariantCulture, $"{effective.ActiveCount}/{effective.TotalEnabledCount}");
+                secondaryLine = effective.StatusLine;
+            }
+        }
+
+        if (effective.CastSequence is { Active: true } seq)
+        {
+            secondaryLine = seq.StatusText;
+        }
+        else if (effective.IsActivelyCasting)
+        {
+            secondaryLine = string.IsNullOrEmpty(secondaryLine) ? "Casting..." : secondaryLine + "  |  Casting...";
+        }
+        else if (effective.GlobalCooldownRemainingSeconds > BuffCooldownTracker.GlobalGateEpsilonSeconds)
+        {
+            string gcdCue = string.Create(CultureInfo.InvariantCulture, $"GCD {effective.GlobalCooldownRemainingSeconds:0.0}s");
+            secondaryLine = string.IsNullOrEmpty(secondaryLine) ? gcdCue : secondaryLine + "  |  " + gcdCue;
         }
 
         if (editing)
             secondaryLine = string.IsNullOrEmpty(secondaryLine) ? "DRAG TO MOVE" : secondaryLine + "  |  DRAG";
 
-        int bgArgb = ApplyAlpha(palette.GlassBackgroundArgb, opacity);
+        int effectiveOpacity = (isAmbientHealthy && !demo && !editing && effective.CastSequence is not { Active: true })
+            ? Math.Clamp((int)Math.Round(opacity * 0.62), MinOpacity, MaxOpacity)
+            : opacity;
+
+        int bgArgb = ApplyAlpha(palette.GlassBackgroundArgb, effectiveOpacity);
         int borderArgb = effective.ShouldPulseBorder
             ? ApplyAlpha(palette.EssentialAccentArgb, (int)Math.Round(Math.Clamp(effective.PulseAlpha, 0.0, 1.0) * 255.0))
-            : ApplyAlpha(palette.OutlineArgb, Math.Min(255, opacity + 20));
+            : ApplyAlpha(palette.OutlineArgb, Math.Min(255, effectiveOpacity + 20));
 
         var chips = new List<HudChipView>(Math.Min(visibleQueue.Count, MaxVisibleChips));
         for (int i = 0; i < visibleQueue.Count && chips.Count < MaxVisibleChips; i++)
@@ -258,13 +321,90 @@ public static class HudPresentation
             palette.TextPrimaryArgb,
             palette.TextMutedArgb,
             accentArgb,
-            opacity,
+            effectiveOpacity,
             fontSize,
             effective.ShouldPulseBorder,
             effective.PulseAlpha,
             slotWidth,
-            chips.ToArray());
+            chips.ToArray(),
+            progressFraction,
+            isAmbientHealthy,
+            nextRefreshHint);
     }
+
+    public static BuffRuntimeStatus? FindClosestRefreshStatus(BuffHudSnapshot snapshot, Settings settings)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        ArgumentNullException.ThrowIfNull(settings);
+
+        if (snapshot.AllStatuses is null || snapshot.AllStatuses.Length == 0)
+            return null;
+
+        BuffRuntimeStatus? best = null;
+        double bestTimeUntilRefresh = double.PositiveInfinity;
+        double bestRemaining = double.PositiveInfinity;
+        int bestCategoryPriority = int.MaxValue;
+
+        for (int i = 0; i < snapshot.AllStatuses.Length; i++)
+        {
+            var st = snapshot.AllStatuses[i];
+            if (st is null || !st.Definition.Enabled || st.State != BuffStateKind.Active)
+                continue;
+
+            var category = st.Definition.Category;
+            if (category == BuffCategory.Optional && !settings.ShowOptionalOnHud)
+                continue;
+            if (category == BuffCategory.PreFight && !snapshot.PreFightArmed)
+                continue;
+
+            if (st.IsPermanent || st.IsPaused || !st.RemainingSeconds.HasValue)
+                continue;
+
+            double rem = st.RemainingSeconds.Value;
+            if (!double.IsFinite(rem) || rem <= 0.0)
+                continue;
+
+            double earlyRefresh = BuffQueueEngine.ResolveEarlyRefreshSeconds(st.Definition, st.DurationSeconds, settings);
+            double timeUntilRefresh = rem - earlyRefresh;
+            int catPriority = CategoryPriority(category);
+
+            bool isBetter;
+            if (best is null)
+            {
+                isBetter = true;
+            }
+            else if (Math.Abs(timeUntilRefresh - bestTimeUntilRefresh) > 1e-9)
+            {
+                isBetter = timeUntilRefresh < bestTimeUntilRefresh;
+            }
+            else if (Math.Abs(rem - bestRemaining) > 1e-9)
+            {
+                isBetter = rem < bestRemaining;
+            }
+            else
+            {
+                isBetter = catPriority < bestCategoryPriority;
+            }
+
+            if (isBetter)
+            {
+                best = st;
+                bestTimeUntilRefresh = timeUntilRefresh;
+                bestRemaining = rem;
+                bestCategoryPriority = catPriority;
+            }
+        }
+
+        return best;
+    }
+
+    private static int CategoryPriority(BuffCategory category) => category switch
+    {
+        BuffCategory.Essential => 0,
+        BuffCategory.PreFight => 1,
+        BuffCategory.Optional => 2,
+        _ => 3
+    };
 
     public static BuffHudSnapshot CreateDemoSnapshot(Settings settings)
     {
@@ -360,7 +500,7 @@ public static class HudPresentation
         BuffStateKind.Missing => "MISS",
         BuffStateKind.PendingCast => TabularMetrics.FormatSecondsFixed(st.PendingCastRemainingSeconds),
         BuffStateKind.Snoozed => TabularMetrics.FormatSecondsFixed(st.SnoozeRemainingSeconds),
-        _ => TabularMetrics.FormatRemainingCompact(st.RemainingSeconds, st.IsPermanent)
+        _ => TabularMetrics.FormatRemainingCompact(st.RemainingSeconds, st.IsPermanent, st.IsPaused)
     };
 
     private static int ApplyAlpha(int argb, int alpha)

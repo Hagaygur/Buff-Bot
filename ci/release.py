@@ -41,6 +41,7 @@ assets = [
     f'dist/BuffBot-{version}-dh4-plugin.zip',
     f'dist/BuffBot-{version}-dh5-plugin.zip',
     'dist/plugin.metadata',
+    'dist/plugin.metadata.sig',
     f'dist/BuffBot-{version}-source.zip',
     'dist/contracts.json',
     'dist/version.json',

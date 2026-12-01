@@ -41,8 +41,34 @@ public sealed class Dh4BuffEngine : IDisposable
     private const uint PropCooldownDuration3 = 0x10001DCDu;
     private const uint PropEffectIsGuildBuff = 0x1000B046u;
 
+    private const uint PropSpellMaster = 0x100011CBu;
+    private const uint PropUsageActionDid = 0x10001AE9u;
+    private const uint PropEnhancementCellFeat = 0x10005CFDu;
+    private const uint PropEnhancementCellFeatArray = 0x10005CFBu;
+    private const uint PropFeat = 0x10001801u;
+    private const uint PropGrantedFeatArray = 0x10001510u;
+    private const uint PropAdvancementFeatArray = 0x10002125u;
+    private const uint PropGrantedFeat = 0x10001516u;
+    private const uint PropAdvancementFeat = 0x100012EBu;
+    private const uint PropAdvancementGrsFeatTrained = 0x100025BEu;
+    private const uint PropFeatList1 = 0x100015EFu;
+    private const uint PropFeatList2 = 0x100015F0u;
+    private const uint PropFeatMetamagicExtend = 0x1000203Du;
+    private const uint PropFeatMetamagicExtendActive = 0x10002048u;
+    private const uint PropSpellMetamagicFlags = 0x1000204Cu;
+    private const uint PropFeatMetamagicFlags = 0x1000204Du;
+    private const uint ExtendSpellFeatDid = 0x70002EDEu;
+    private const uint ImprovedExtendSpellFeatDid = 0x7000D0F3u;
+    private const uint WeaponSetShortcutType = 18u;
+
     private const int PollIntervalMs = 200;
+    private const int FastSequencePollMs = 100;
     private const int SaveDebounceMs = 250;
+    private const double ExpectedDispatchWindowSeconds = 0.50;
+    private const double StartSequenceInputGuardSeconds = 0.25;
+    private const double DispatchInputGuardSeconds = 0.20;
+    private const double SyntheticSendKeyGuardSeconds = 0.25;
+    private const int VkEscape = 0x1B;
     private const int MaxWeenieCacheEntries = 512;
     private const double EffectLearningWindowSeconds = 3.0;
     private const double LogRateLimitSeconds = 10.0;
@@ -72,9 +98,25 @@ public sealed class Dh4BuffEngine : IDisposable
     private string _lastServerName = "";
     private string _lastCharacterName = "";
     private ActiveBuffObservation[] _lastActiveEffects = Array.Empty<ActiveBuffObservation>();
+    private Dictionary<string, ResolvedBuffActionMeta>? _lastActionMeta;
     private BuffHudSnapshot _lastSnapshot;
     private IHotbarSlot[] _cachedHotbar = Array.Empty<IHotbarSlot>();
     private double _lastHotbarRefreshMono = double.NegativeInfinity;
+    private bool _progressBarActive;
+    private double _progressBarDeadline = double.NegativeInfinity;
+    private readonly bool _pollingEnabled;
+    private bool _fastPollActive;
+    private double _ignoreUserInputUntil = double.NegativeInfinity;
+    private int _expectedDispatchHotbar;
+    private int _expectedDispatchSlot;
+    private uint _expectedDispatchActionDid;
+    private string? _expectedDispatchBuffId;
+    private double _expectedDispatchUntil = double.NegativeInfinity;
+    private int _lastSyntheticSendKeyVk;
+    private double _lastSyntheticSendKeyUntil = double.NegativeInfinity;
+    private bool _characterHasExtend;
+    private bool _buildHasExtend;
+    private bool _buildExtendDirty = true;
 
     private readonly System.Threading.Timer _pollTimer;
     private readonly System.Threading.Timer _saveTimer;
@@ -111,6 +153,7 @@ public sealed class Dh4BuffEngine : IDisposable
 
         SubscribeSdkEvents();
 
+        _pollingEnabled = startPolling;
         _saveTimer = new System.Threading.Timer(OnSaveTimerElapsed, null, Timeout.Infinite, Timeout.Infinite);
         _pollTimer = new System.Threading.Timer(
             OnPollTimerElapsed,
@@ -145,7 +188,128 @@ public sealed class Dh4BuffEngine : IDisposable
         }
     }
 
-    public double GetMonotonicNow() => _clock.Elapsed.TotalSeconds;
+    public double ClockOffsetSeconds { get; set; }
+
+    public double GetMonotonicNow() => _clock.Elapsed.TotalSeconds + ClockOffsetSeconds;
+
+    public bool CharacterHasExtend
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _characterHasExtend;
+            }
+        }
+    }
+
+    public bool? GetBuffSupportsExtend(string buffId)
+    {
+        if (string.IsNullOrWhiteSpace(buffId))
+            return null;
+
+        lock (_stateLock)
+        {
+            if (_lastActionMeta is not null && _lastActionMeta.TryGetValue(buffId, out var meta))
+                return meta.SupportsExtend;
+        }
+
+        return null;
+    }
+
+    public (bool Found, BuffExtendMode LiveMode, ushort MetamagicsOn, ushort MetamagicsOff) GetHotbarSlotExtendState(int hotbar1, int slot1)
+    {
+        if (hotbar1 is < 1 or > 20 || slot1 is < 1 or > 10)
+            return (false, BuffExtendMode.Standard, 0, 0);
+
+        IHotbarSlot[] hotbar;
+        lock (_stateLock)
+        {
+            hotbar = _cachedHotbar;
+        }
+
+        if (TryFindHotbarSlot(hotbar, hotbar1, slot1, out var slot)
+            && slot is not null
+            && slot.ItemIid == 0
+            && slot.ShortcutType != WeaponSetShortcutType
+            && slot.ReferenceDid != 0)
+        {
+            return (true, MetamagicHelper.ReadExtendModeFromHotbar(slot.MetamagicsOn, slot.MetamagicsOff), slot.MetamagicsOn, slot.MetamagicsOff);
+        }
+
+        return (false, BuffExtendMode.Standard, 0, 0);
+    }
+
+    public BuffExtendMode ResolveInitialExtendModeForHotbar(int hotbar1, int slot1)
+    {
+        if (!CharacterHasExtend)
+            return BuffExtendMode.Standard;
+
+        var live = GetHotbarSlotExtendState(hotbar1, slot1);
+        return live.Found ? live.LiveMode : BuffExtendMode.Standard;
+    }
+
+    public (bool Accepted, string Message) SetBuffExtendMode(string buffId, BuffExtendMode mode)
+    {
+        if (_disposed)
+            return (false, "Plugin disposed.");
+        if (string.IsNullOrWhiteSpace(buffId))
+            return (false, "No buff specified.");
+
+        BuffExtendMode normalizedMode = Enum.IsDefined(mode) ? mode : BuffExtendMode.Standard;
+        BuffDefinition? targetDef = null;
+        bool hasExtend;
+        ResolvedBuffActionMeta? meta = null;
+
+        lock (_stateLock)
+        {
+            hasExtend = _characterHasExtend;
+            int idx = FindBuffIndexLocked(buffId);
+            if (idx >= 0)
+                targetDef = _settings.Buffs[idx].Normalize();
+            if (targetDef is not null && _lastActionMeta is not null)
+                _lastActionMeta.TryGetValue(targetDef.Id, out meta);
+        }
+
+        if (targetDef is null)
+            return (false, $"Buff '{buffId}' not found.");
+
+        if (normalizedMode != BuffExtendMode.Standard && !hasExtend)
+        {
+            const string refuseNoFeat = "Cannot set Extend: this character does not have the Extend Spell feat.";
+            RaiseStatus(refuseNoFeat);
+            return (false, refuseNoFeat);
+        }
+
+        if (meta is null)
+        {
+            var resolved = ResolveActionMetadata(GetMonotonicNow());
+            resolved?.TryGetValue(targetDef.Id, out meta);
+        }
+
+        if (normalizedMode == BuffExtendMode.AlwaysOn && meta?.SupportsExtend == false)
+        {
+            string refuseUnsupported = $"Cannot set Extend: '{targetDef.DisplayName}' does not accept Extend Spell.";
+            RaiseStatus(refuseUnsupported);
+            return (false, refuseUnsupported);
+        }
+
+        UpdateSettings(s =>
+        {
+            for (int i = 0; i < s.Buffs.Length; i++)
+            {
+                if (string.Equals(s.Buffs[i].Id, targetDef.Id, StringComparison.OrdinalIgnoreCase))
+                {
+                    s.Buffs[i] = (s.Buffs[i] with { ExtendMode = normalizedMode }).Normalize();
+                    break;
+                }
+            }
+        });
+
+        string okMsg = $"Set Extend for '{targetDef.DisplayName}' to {normalizedMode.DisplayName()}.";
+        RaiseStatus(okMsg);
+        return (true, okMsg);
+    }
 
     public void UpdateSettings(Action<Settings> mutator, bool saveImmediately = false)
     {
@@ -182,8 +346,15 @@ public sealed class Dh4BuffEngine : IDisposable
         });
     }
 
-    public BuffHudSnapshot PollOnce(double? monotonicNowOverride = null)
+    public BuffHudSnapshot PollOnce(double? monotonicNowOverride = null) =>
+        PollOnceCore(monotonicNowOverride, allowSequenceStep: true);
+
+    private BuffHudSnapshot PollOnceCore(double? monotonicNowOverride, bool allowSequenceStep) =>
+        PollOnceCore(monotonicNowOverride, allowSequenceStep, out _);
+
+    private BuffHudSnapshot PollOnceCore(double? monotonicNowOverride, bool allowSequenceStep, out string? sequenceStatusMessage)
     {
+        sequenceStatusMessage = null;
         if (_disposed)
             return GetLastSnapshot();
 
@@ -197,19 +368,39 @@ public sealed class Dh4BuffEngine : IDisposable
             bool isDead = EvaluateIsDead(character);
             int? currentSelfSp = character?.SpellPoints_Current;
             double serverTs = SafeGetServerTimestamp();
+            double serverSpellGcd = character is not null
+                ? (TryReadEntityDoubleProperty(character, BuffCooldownTracker.SpellGlobalCooldownTimerPropId) ?? 0.0)
+                : 0.0;
+            double serverActionGcd = character is not null
+                ? (TryReadEntityDoubleProperty(character, BuffCooldownTracker.ActionGlobalCooldownTimerPropId) ?? 0.0)
+                : 0.0;
+            int? spellCastStage = character is not null
+                ? TryReadEntityInt32Property(character, BuffCooldownTracker.SpellCastStagePropId)
+                : null;
+            int? actionEffectStage = character is not null
+                ? TryReadEntityInt32Property(character, BuffCooldownTracker.ActionCurrentEffectStagePropId)
+                : null;
 
             var activeEffects = ReadActiveEffects(now, serverTs);
-            var actionMeta = ResolveActionMetadata(now);
+            IHotbarSlot[] hotbar = GetHotbarCached(now);
+            bool characterHasExtend = DetectCharacterHasExtend(character, hotbar);
+            var actionMeta = ResolveActionMetadata(now, hotbar);
             var timerExpiries = ReadServerCooldownExpiries(character, actionMeta);
+            bool userMoving = IsUserMoving();
 
             BuffHudSnapshot snapshot;
             Settings settingsCopy;
             bool settingsMutatedByLearn = false;
+            QueuedBuffItem? nextSeqItem = null;
+            string? seqCompletionMsg = null;
+            ActiveBuffObservation[] seqBaseline = Array.Empty<ActiveBuffObservation>();
 
             lock (_stateLock)
             {
                 if (_disposed)
                     return _lastSnapshot;
+
+                _characterHasExtend = characterHasExtend;
 
                 if (serverTs > 0.0 || timerExpiries is not null)
                 {
@@ -219,6 +410,20 @@ public sealed class Dh4BuffEngine : IDisposable
                         chargeObservations: null,
                         hydrationSucceeded: character is not null,
                         now: now);
+                }
+
+                _cooldowns.UpdateGlobalCastState(
+                    serverSpellGcd,
+                    serverActionGcd,
+                    serverTs,
+                    spellCastStage,
+                    actionEffectStage,
+                    IsProgressBarActiveLocked(now),
+                    now);
+
+                if (userMoving && HardStopOnUserActionLocked())
+                {
+                    seqCompletionMsg = "Cast sequence stopped (user action)";
                 }
 
                 if (_settings.AutoLearnEffectDids && _pendingLearns.Count > 0)
@@ -235,10 +440,37 @@ public sealed class Dh4BuffEngine : IDisposable
                     isDead,
                     now,
                     actionMeta,
-                    currentSelfSp);
+                    currentSelfSp,
+                    characterHasExtend);
 
                 _lastActiveEffects = activeEffects;
+                _lastActionMeta = actionMeta;
                 _lastSnapshot = snapshot;
+
+                if (allowSequenceStep && seqCompletionMsg is null)
+                {
+                    if (_queueEngine.TryStepCastSequence(_settings, now, out nextSeqItem, out seqCompletionMsg))
+                    {
+                        seqBaseline = activeEffects;
+                    }
+                    else if (seqCompletionMsg is not null)
+                    {
+                        snapshot = _queueEngine.Evaluate(
+                            _settings.Buffs,
+                            activeEffects,
+                            _settings,
+                            _cooldowns,
+                            inTown,
+                            isDead,
+                            now,
+                            actionMeta,
+                            currentSelfSp,
+                            characterHasExtend);
+                        _lastSnapshot = snapshot;
+                    }
+                }
+
+                SyncPollCadenceLocked();
                 settingsCopy = _settings.Copy();
             }
 
@@ -246,6 +478,64 @@ public sealed class Dh4BuffEngine : IDisposable
             {
                 ScheduleDebouncedSave();
                 SettingsChanged?.Invoke(settingsCopy);
+            }
+
+            if (seqCompletionMsg is not null)
+            {
+                sequenceStatusMessage = seqCompletionMsg;
+                RaiseStatus(seqCompletionMsg);
+            }
+
+            if (nextSeqItem is not null)
+            {
+                if (settingsCopy.StopCastAllOnUserAction && IsUserMoving())
+                {
+                    sequenceStatusMessage = "Cast sequence stopped (user action)";
+                    CancelCastAll(sequenceStatusMessage, monotonicNowOverride);
+                    return GetLastSnapshot();
+                }
+
+                BuffDefinition def = nextSeqItem.Status.Definition;
+                uint resolvedDid = def.ActionDid;
+                if (actionMeta is not null && actionMeta.TryGetValue(def.Id, out var resolvedMeta) && resolvedMeta.ResolvedActionDid > 0)
+                    resolvedDid = resolvedMeta.ResolvedActionDid;
+
+                double dispatchNow = monotonicNowOverride ?? GetMonotonicNow();
+                lock (_stateLock)
+                {
+                    if (_disposed || !_queueEngine.IsCastSequenceActive)
+                        return _lastSnapshot;
+
+                    _expectedDispatchHotbar = def.IsHotbar ? def.Hotbar : 0;
+                    _expectedDispatchSlot = def.IsHotbar ? def.Slot : 0;
+                    _expectedDispatchActionDid = resolvedDid;
+                    _expectedDispatchBuffId = def.Id;
+                    _expectedDispatchUntil = dispatchNow + ExpectedDispatchWindowSeconds;
+                    _ignoreUserInputUntil = Math.Max(_ignoreUserInputUntil, dispatchNow + DispatchInputGuardSeconds);
+
+                    // Do-Not-Drop-Clicks: record retry attempt WITHOUT marking PendingCast or starting animation gate yet.
+                    _queueEngine.RecordSequenceAttemptDispatched(def.Id, dispatchNow, _cooldowns);
+                    if (_settings.AutoLearnEffectDids)
+                        _pendingLearns[def.Id] = new PendingLearnEntry(def.Id, dispatchNow, seqBaseline);
+                }
+
+                if (DispatchCastAction(def, monotonicNowOverride, out string dispatchError, out _))
+                {
+                    double postDispatchNow = monotonicNowOverride ?? GetMonotonicNow();
+                    lock (_stateLock)
+                    {
+                        _ignoreUserInputUntil = Math.Max(_ignoreUserInputUntil, postDispatchNow + DispatchInputGuardSeconds);
+                        if (string.Equals(_expectedDispatchBuffId, def.Id, StringComparison.OrdinalIgnoreCase))
+                            _expectedDispatchUntil = Math.Max(_expectedDispatchUntil, postDispatchNow + ExpectedDispatchWindowSeconds);
+                    }
+                    sequenceStatusMessage = $"Attempting {def.DisplayName} ({def.FormatCastSource()})...";
+                    RaiseStatus(sequenceStatusMessage);
+                    return PollOnceCore(monotonicNowOverride, allowSequenceStep: false);
+                }
+
+                LogWarning("cast-all-dispatch", $"Cast All failed on '{def.DisplayName}': {dispatchError}");
+                sequenceStatusMessage = $"Cast All cannot cast {def.DisplayName}: {dispatchError}";
+                RaiseStatus(sequenceStatusMessage);
             }
 
             SnapshotUpdated?.Invoke(snapshot, settingsCopy);
@@ -258,23 +548,157 @@ public sealed class Dh4BuffEngine : IDisposable
         }
     }
 
+    public (bool Active, string Message) StartOrToggleCastAll(
+        BuffCategory? categoryFilter = null,
+        double? monotonicNowOverride = null,
+        bool respectUnifiedScopeSettings = false)
+    {
+        if (_disposed)
+            return (false, "Plugin disposed");
+
+        // Refresh world snapshot first (without stepping a prior sequence) so town/dead/active effects are current.
+        PollOnceCore(monotonicNowOverride, allowSequenceStep: false);
+
+        double startNow = monotonicNowOverride ?? GetMonotonicNow();
+        bool active;
+        string message;
+        lock (_stateLock)
+        {
+            (active, message) = _queueEngine.StartOrToggleCastSequence(categoryFilter, startNow, _settings, respectUnifiedScopeSettings);
+            if (active)
+                _ignoreUserInputUntil = Math.Max(_ignoreUserInputUntil, startNow + StartSequenceInputGuardSeconds);
+            else
+                ClearExpectedDispatchLocked();
+            SyncPollCadenceLocked();
+        }
+
+        if (active)
+        {
+            // Step immediately so Buff #1 fires right away when the global cast gate is clear.
+            PollOnceCore(monotonicNowOverride, allowSequenceStep: true, out string? stepMessage);
+            lock (_stateLock)
+            {
+                active = _queueEngine.IsCastSequenceActive;
+                SyncPollCadenceLocked();
+            }
+
+            if (!active)
+            {
+                // Immediate completion/stop (e.g. "All buffs active.") was already raised by PollOnceCore;
+                // do not overwrite it with "Cast All started.".
+                string finalMsg = !string.IsNullOrWhiteSpace(stepMessage) ? stepMessage : message;
+                return (false, finalMsg);
+            }
+
+            if (!string.IsNullOrWhiteSpace(stepMessage))
+                return (true, $"{message} {stepMessage}");
+        }
+        else
+        {
+            PollOnceCore(monotonicNowOverride, allowSequenceStep: false);
+        }
+
+        RaiseStatus(message);
+        return (active, message);
+    }
+
+    public bool CancelCastAll(string reason = "Cancelled", double? monotonicNowOverride = null)
+    {
+        if (_disposed)
+            return false;
+
+        bool cancelled;
+        lock (_stateLock)
+        {
+            cancelled = _queueEngine.CancelCastSequence(reason);
+            ClearExpectedDispatchLocked();
+            SyncPollCadenceLocked();
+        }
+
+        if (cancelled)
+        {
+            PollOnceCore(monotonicNowOverride, allowSequenceStep: false);
+            RaiseStatus(string.IsNullOrWhiteSpace(reason) || reason == "Cancelled" ? "Cast sequence stopped." : reason);
+        }
+
+        return cancelled;
+    }
+
+    private void SyncPollCadenceLocked()
+    {
+        if (!_pollingEnabled || _disposed)
+            return;
+
+        bool wantFast = _queueEngine.IsCastSequenceActive;
+        if (wantFast == _fastPollActive)
+            return;
+
+        _fastPollActive = wantFast;
+        int interval = wantFast ? FastSequencePollMs : PollIntervalMs;
+        try
+        {
+            _pollTimer.Change(interval, interval);
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private void ClearExpectedDispatchLocked()
+    {
+        _expectedDispatchHotbar = 0;
+        _expectedDispatchSlot = 0;
+        _expectedDispatchActionDid = 0;
+        _expectedDispatchBuffId = null;
+        _expectedDispatchUntil = double.NegativeInfinity;
+    }
+
+    private bool HardStopOnUserActionLocked()
+    {
+        if (!_queueEngine.IsCastSequenceActive || !_settings.StopCastAllOnUserAction)
+            return false;
+
+        _queueEngine.CancelCastSequence("Cast sequence stopped (user action)");
+        ClearExpectedDispatchLocked();
+        SyncPollCadenceLocked();
+        return true;
+    }
+
+    private bool IsUserMoving()
+    {
+        try
+        {
+            return _data.RunningForward
+                || _data.WalkingForward
+                || _data.RunningBackward
+                || _data.WalkingBackward
+                || _data.TurnLeft
+                || _data.TurnRight
+                || _data.StrafeLeft
+                || _data.StrafeRight;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public CastDispatchOutcome TryCastNext(BuffCategory? categoryFilter = null, double? monotonicNowOverride = null)
     {
         if (_disposed)
             return new CastDispatchOutcome(false, null, null, "Plugin disposed");
 
-        double now = monotonicNowOverride ?? GetMonotonicNow();
-
         // Ensure snapshot is fresh before selecting the #1 castable buff.
-        BuffHudSnapshot snapshot = PollOnce(now);
+        BuffHudSnapshot snapshot = PollOnceCore(monotonicNowOverride, allowSequenceStep: false);
 
+        double selectNow = monotonicNowOverride ?? GetMonotonicNow();
         Settings settingsCopy;
         CastSelectionResult selection;
         ActiveBuffObservation[] baselineEffects;
         lock (_stateLock)
         {
             settingsCopy = _settings.Copy();
-            selection = _queueEngine.SelectNextCastable(snapshot, categoryFilter, settingsCopy, now);
+            selection = _queueEngine.SelectNextCastable(snapshot, categoryFilter, settingsCopy, selectNow);
             baselineEffects = _lastActiveEffects;
         }
 
@@ -285,31 +709,35 @@ public sealed class Dh4BuffEngine : IDisposable
         }
 
         BuffDefinition def = selection.Item.Status.Definition;
-        if (!DispatchCastAction(def, out string dispatchError, out ResolvedBuffActionMeta? meta))
+        if (!DispatchCastAction(def, monotonicNowOverride, out string dispatchError, out ResolvedBuffActionMeta? meta))
         {
             LogWarning("cast-dispatch", $"Failed to cast '{def.DisplayName}': {dispatchError}");
             RaiseStatus($"Cannot cast {def.DisplayName}: {dispatchError}");
             return new CastDispatchOutcome(false, def.Id, def.DisplayName, dispatchError);
         }
 
+        double postDispatchNow = monotonicNowOverride ?? GetMonotonicNow();
         lock (_stateLock)
         {
+            double effectiveGrace = BuffQueueEngine.ResolveEffectivePendingCastGrace(def, _settings);
             _queueEngine.RecordCastDispatched(
                 def.Id,
-                now,
-                _settings.PendingCastGraceSeconds,
+                postDispatchNow,
+                effectiveGrace,
                 _cooldowns,
                 def,
-                meta);
+                meta,
+                _settings.CastAnimationDelaySeconds,
+                _settings.GlobalCooldownFloorSeconds);
 
             if (_settings.AutoLearnEffectDids)
             {
-                _pendingLearns[def.Id] = new PendingLearnEntry(def.Id, now, baselineEffects);
+                _pendingLearns[def.Id] = new PendingLearnEntry(def.Id, postDispatchNow, baselineEffects);
             }
         }
 
         // Immediately advance the queue so #1 -> #2 reflects PendingCast grace without waiting for next poll.
-        PollOnce(now);
+        PollOnceCore(monotonicNowOverride, allowSequenceStep: false);
 
         string okMsg = $"Cast {def.DisplayName} ({def.FormatCastSource()})";
         RaiseStatus(okMsg);
@@ -414,6 +842,7 @@ public sealed class Dh4BuffEngine : IDisposable
 
         string cmd = parts[idx].ToLowerInvariant();
         string arg = idx + 1 < parts.Length ? parts[idx + 1] : "";
+        string arg2 = idx + 2 < parts.Length ? parts[idx + 2] : "";
 
         switch (cmd)
         {
@@ -422,6 +851,87 @@ public sealed class Dh4BuffEngine : IDisposable
 
             case "cast":
                 return TryCastNext(null, monotonicNowOverride).Message;
+
+            case "castall":
+            {
+                string scopeArg = arg.ToLowerInvariant();
+                BuffCategory? filter = scopeArg switch
+                {
+                    "core" or "essential" => BuffCategory.Essential,
+                    "opt" or "optional" or "sec" or "secondary" => BuffCategory.Optional,
+                    "prep" or "prefight" => BuffCategory.PreFight,
+                    _ => null
+                };
+                return StartOrToggleCastAll(filter, monotonicNowOverride).Message;
+            }
+
+            case "stop":
+            case "cancel":
+                return CancelCastAll("Stopped by command", monotonicNowOverride)
+                    ? "Cast sequence stopped."
+                    : "No cast sequence active.";
+
+            case "single":
+            case "singlebutton":
+            {
+                bool nextSingle = false;
+                UpdateSettings(s =>
+                {
+                    s.SingleButtonCastAll = arg.Equals("on", StringComparison.OrdinalIgnoreCase)
+                        ? true
+                        : arg.Equals("off", StringComparison.OrdinalIgnoreCase)
+                            ? false
+                            : !s.SingleButtonCastAll;
+                    nextSingle = s.SingleButtonCastAll;
+                });
+                return nextSingle
+                    ? "Single-button Cast All: ON (one press casts full queue sequentially)."
+                    : "Single-button Cast All: OFF (one press casts 1 buff; use /bb castall for sequence).";
+            }
+
+            case "delay":
+            {
+                if (!SettingsInput.TryDoubleRange(arg, 0.0, 4.0, out double delaySec))
+                    return "Usage: /bb delay <0.0-4.0>";
+                double rounded = Math.Round(delaySec, 2);
+                UpdateSettings(s => s.CastAnimationDelaySeconds = rounded);
+                return string.Create(CultureInfo.InvariantCulture, $"Cast animation delay set to {rounded:0.00}s.");
+            }
+
+            case "retry":
+            {
+                if (!SettingsInput.TryDoubleRange(arg, 0.25, 2.0, out double retrySec))
+                    return "Usage: /bb retry <0.25-2.0>";
+                double rounded = Math.Round(retrySec, 2);
+                UpdateSettings(s => s.CastRetryIntervalSeconds = rounded);
+                return string.Create(CultureInfo.InvariantCulture, $"Cast retry interval set to {rounded:0.00}s.");
+            }
+
+            case "gcd":
+            {
+                if (!SettingsInput.TryDoubleRange(arg, 0.0, 3.0, out double gcdSec))
+                    return "Usage: /bb gcd <0.0-3.0>";
+                double rounded = Math.Round(gcdSec, 2);
+                UpdateSettings(s => s.GlobalCooldownFloorSeconds = rounded);
+                return string.Create(CultureInfo.InvariantCulture, $"Global cooldown floor set to {rounded:0.00}s.");
+            }
+
+            case "extend":
+            {
+                if (idx + 2 >= parts.Length)
+                    return "Usage: /bb extend <buff|index> <on|off|std>";
+
+                string modeToken = parts[^1];
+                if (!BuffExtendModeExtensions.TryParse(modeToken, out var parsedMode))
+                    return "Usage: /bb extend <buff|index> <on|off|std>";
+
+                string targetToken = string.Join(' ', parts[(idx + 1)..^1]).Trim();
+                string? matchedId = ResolveBuffIdByToken(targetToken);
+                if (matchedId is null)
+                    return $"Buff '{targetToken}' not found.";
+
+                return SetBuffExtendMode(matchedId, parsedMode).Message;
+            }
 
             case "core":
                 return TryCastNext(BuffCategory.Essential, monotonicNowOverride).Message;
@@ -494,6 +1004,30 @@ public sealed class Dh4BuffEngine : IDisposable
                             s.HudStyle = HudDisplayStyle.ChipStrip;
                         });
                         return "Micro-HUD set to ChipStrip.";
+                    }
+                    if (hudArg is "radial" or "ring" or "radialring")
+                    {
+                        UpdateSettings(s =>
+                        {
+                            s.HudEnabled = true;
+                            s.HudStyle = HudDisplayStyle.RadialRing;
+                        });
+                        return "Micro-HUD set to RadialRing.";
+                    }
+                    if (hudArg is "autohide" or "auto-hide")
+                    {
+                        string toggleArg = arg2.ToLowerInvariant();
+                        bool nextAutoHide = false;
+                        UpdateSettings(s =>
+                        {
+                            s.AutoHideWhenAllActive = toggleArg == "on"
+                                ? true
+                                : toggleArg == "off"
+                                    ? false
+                                    : !s.AutoHideWhenAllActive;
+                            nextAutoHide = s.AutoHideWhenAllActive;
+                        });
+                        return $"Micro-HUD auto-hide when all active: {(nextAutoHide ? "ON" : "OFF")}.";
                     }
                     if (hudArg == "reset")
                     {
@@ -608,10 +1142,192 @@ public sealed class Dh4BuffEngine : IDisposable
         TryRegister(events.OnEffectExpress, OnEffectExpressAsync, "OnEffectExpress");
         TryRegister(events.OnEffectSuppress, OnEffectSuppressAsync, "OnEffectSuppress");
         TryRegister(events.OnEffectUpdateDuration, OnEffectUpdateDurationAsync, "OnEffectUpdateDuration");
+        TryRegister(events.OnHotbarUsage, OnHotbarUsageAsync, "OnHotbarUsage");
+        TryRegister(events.OnRunScript, OnRunScriptAsync, "OnRunScript");
+        TryRegister(events.OnUserInput, OnUserInputAsync, "OnUserInput");
+        TryRegister(events.OnProgressStart, OnProgressStartAsync, "OnProgressStart");
+        TryRegister(events.OnProgressStop, OnProgressStopAsync, "OnProgressStop");
         TryRegister(events.OnLogin, OnLoginAsync, "OnLogin");
         TryRegister(events.OnLogout, OnLogoutAsync, "OnLogout");
+        TryRegister(events.OnLevelup, OnLevelupAsync, "OnLevelup");
+        TryRegister(events.OnAllEnhancementsUpdated, OnAllEnhancementsUpdatedAsync, "OnAllEnhancementsUpdated");
+        TryRegister(events.OnEnhancementTreeUpdated, OnEnhancementTreeUpdatedAsync, "OnEnhancementTreeUpdated");
         TryRegister(events.KeyDown, OnKeyDownAsync, "KeyDown");
         TryRegister(events.KeyUp, OnKeyUpAsync, "KeyUp");
+    }
+
+    private void TryRegister<T1, T2>(IEventRegistrar<T1, T2>? registrar, Func<T1, T2, Task> handler, string name)
+    {
+        if (registrar is null)
+            return;
+        try
+        {
+            registrar.AddHandler(handler);
+        }
+        catch (Exception ex)
+        {
+            LogWarning($"reg-{name}", $"Could not subscribe to {name}: {ex.Message}");
+        }
+    }
+
+    private bool IsProgressBarActiveLocked(double now)
+    {
+        if (_progressBarActive && (!double.IsFinite(_progressBarDeadline) || now >= _progressBarDeadline))
+        {
+            _progressBarActive = false;
+            _progressBarDeadline = double.NegativeInfinity;
+        }
+        return _progressBarActive;
+    }
+
+    private Task OnProgressStartAsync(string? _)
+    {
+        if (_disposed)
+            return Task.CompletedTask;
+
+        double now = GetMonotonicNow();
+        bool confirmed = false;
+        lock (_stateLock)
+        {
+            _progressBarActive = true;
+            _progressBarDeadline = now + BuffCooldownTracker.ProgressBarSafetyCapSeconds;
+            _cooldowns.SetProgressBarActive(true, now);
+            if (_queueEngine.IsCastSequenceActive
+                && _queueEngine.ActiveSequenceBuffId is not null
+                && now >= _queueEngine.ActiveSequenceLastAttemptAt)
+            {
+                confirmed = _queueEngine.ConfirmActiveSequenceAttempt(now, _settings, _cooldowns, _settings.Buffs, _lastActionMeta);
+            }
+        }
+
+        if (confirmed)
+            PollOnceCore(now, allowSequenceStep: false);
+
+        return Task.CompletedTask;
+    }
+
+    private Task OnProgressStopAsync(string? _)
+    {
+        if (_disposed)
+            return Task.CompletedTask;
+
+        double now = GetMonotonicNow();
+        lock (_stateLock)
+        {
+            _progressBarActive = false;
+            _progressBarDeadline = double.NegativeInfinity;
+            _cooldowns.SetProgressBarActive(false, now);
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private Task OnHotbarUsageAsync(IHotbarSlot? slot)
+    {
+        if (_disposed || slot is null)
+            return Task.CompletedTask;
+
+        double now = GetMonotonicNow();
+        bool confirmed = false;
+        bool hardStopped = false;
+        lock (_stateLock)
+        {
+            if (_disposed)
+                return Task.CompletedTask;
+
+            bool matchesSlot = _expectedDispatchHotbar > 0
+                && ((slot.Bar == (uint)_expectedDispatchHotbar && slot.Slot == (uint)_expectedDispatchSlot)
+                    || ((slot.Bar + 1) == (uint)_expectedDispatchHotbar && (slot.Slot + 1) == (uint)_expectedDispatchSlot));
+            bool matchesDid = _expectedDispatchActionDid > 0 && slot.ReferenceDid == _expectedDispatchActionDid;
+            bool matchesExpected = now <= _expectedDispatchUntil
+                && !string.IsNullOrWhiteSpace(_expectedDispatchBuffId)
+                && (matchesSlot || matchesDid);
+
+            if (matchesExpected)
+            {
+                string expectedId = _expectedDispatchBuffId!;
+                if (_queueEngine.IsCastSequenceActive && _cooldowns.IsServerCastAndGcdClear(now))
+                {
+                    int idx = FindBuffIndexLocked(expectedId);
+                    BuffDefinition? def = idx >= 0 ? _settings.Buffs[idx].Normalize() : null;
+                    ResolvedBuffActionMeta? meta = null;
+                    _lastActionMeta?.TryGetValue(expectedId, out meta);
+                    confirmed = _queueEngine.ConfirmSequenceAttemptClicked(expectedId, now, _settings, _cooldowns, def, meta);
+                }
+            }
+            else if (_queueEngine.IsCastSequenceActive && _settings.StopCastAllOnUserAction)
+            {
+                hardStopped = HardStopOnUserActionLocked();
+            }
+        }
+
+        if (hardStopped)
+        {
+            PollOnceCore(now, allowSequenceStep: false);
+            RaiseStatus("Cast sequence stopped (user action)");
+        }
+        else if (confirmed)
+        {
+            PollOnceCore(now, allowSequenceStep: false);
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private Task OnRunScriptAsync(ScriptEventArgs? args)
+    {
+        if (_disposed || args is null)
+            return Task.CompletedTask;
+
+        ulong selfId = _lastCharacterId ?? 0ul;
+        if (selfId == 0)
+        {
+            try { selfId = _data.GetCurrentCharacterId() ?? 0ul; } catch { }
+        }
+        if (selfId == 0 || args.ScriptSourceIid != selfId)
+            return Task.CompletedTask;
+
+        double now = GetMonotonicNow();
+        bool confirmed = false;
+        lock (_stateLock)
+        {
+            if (!_disposed
+                && _queueEngine.IsCastSequenceActive
+                && _queueEngine.ActiveSequenceBuffId is not null
+                && now >= _queueEngine.ActiveSequenceLastAttemptAt)
+            {
+                confirmed = _queueEngine.ConfirmActiveSequenceAttempt(now, _settings, _cooldowns, _settings.Buffs, _lastActionMeta);
+            }
+        }
+
+        if (confirmed)
+            PollOnceCore(now, allowSequenceStep: false);
+
+        return Task.CompletedTask;
+    }
+
+    private Task OnUserInputAsync(uint inputAction, ulong timestamp)
+    {
+        if (_disposed)
+            return Task.CompletedTask;
+
+        double now = GetMonotonicNow();
+        bool stopped = false;
+        lock (_stateLock)
+        {
+            if (_disposed || now <= _ignoreUserInputUntil)
+                return Task.CompletedTask;
+
+            stopped = HardStopOnUserActionLocked();
+        }
+
+        if (stopped)
+        {
+            PollOnceCore(now, allowSequenceStep: false);
+            RaiseStatus("Cast sequence stopped (user action)");
+        }
+
+        return Task.CompletedTask;
     }
 
     private void TryRegister<T>(IEventRegistrar<T>? registrar, Func<T, Task> handler, string name)
@@ -699,6 +1415,49 @@ public sealed class Dh4BuffEngine : IDisposable
         lock (_stateLock)
         {
             _lastHotbarRefreshMono = double.NegativeInfinity;
+            _buildExtendDirty = true;
+        }
+
+        PollOnce();
+        return Task.CompletedTask;
+    }
+
+    private Task OnLevelupAsync(ILevelupData? _)
+    {
+        if (_disposed)
+            return Task.CompletedTask;
+
+        lock (_stateLock)
+        {
+            _buildExtendDirty = true;
+        }
+
+        PollOnce();
+        return Task.CompletedTask;
+    }
+
+    private Task OnAllEnhancementsUpdatedAsync()
+    {
+        if (_disposed)
+            return Task.CompletedTask;
+
+        lock (_stateLock)
+        {
+            _buildExtendDirty = true;
+        }
+
+        PollOnce();
+        return Task.CompletedTask;
+    }
+
+    private Task OnEnhancementTreeUpdatedAsync(uint _)
+    {
+        if (_disposed)
+            return Task.CompletedTask;
+
+        lock (_stateLock)
+        {
+            _buildExtendDirty = true;
         }
 
         PollOnce();
@@ -725,8 +1484,17 @@ public sealed class Dh4BuffEngine : IDisposable
             _lastCharacterId = null;
             _lastServerName = "";
             _lastCharacterName = "";
+            _characterHasExtend = false;
+            _buildHasExtend = false;
+            _buildExtendDirty = true;
             _settings = sharedSettings;
+            _progressBarActive = false;
+            _progressBarDeadline = double.NegativeInfinity;
+            ClearExpectedDispatchLocked();
+            _ignoreUserInputUntil = double.NegativeInfinity;
+            _lastSyntheticSendKeyUntil = double.NegativeInfinity;
             _queueEngine.Reset();
+            SyncPollCadenceLocked();
             _cooldowns.Reset();
             _hotkeyMatcher.Reset();
             _durationOverrides.Clear();
@@ -734,6 +1502,7 @@ public sealed class Dh4BuffEngine : IDisposable
             _cachedHotbar = Array.Empty<IHotbarSlot>();
             _lastHotbarRefreshMono = double.NegativeInfinity;
             _lastActiveEffects = Array.Empty<ActiveBuffObservation>();
+            _lastActionMeta = null;
         }
 
         SettingsChanged?.Invoke(sharedSettings.Copy());
@@ -752,6 +1521,8 @@ public sealed class Dh4BuffEngine : IDisposable
 
         double now = GetMonotonicNow();
         bool firstPress;
+        bool sequenceActive;
+        bool isSyntheticSendKey;
         Settings snapshotSettings;
 
         lock (_stateLock)
@@ -759,6 +1530,8 @@ public sealed class Dh4BuffEngine : IDisposable
             firstPress = _hotkeyMatcher.UpdateSdkKeyState(vk, isDown: true);
             if (!firstPress)
                 return Task.CompletedTask;
+            sequenceActive = _queueEngine.IsCastSequenceActive;
+            isSyntheticSendKey = vk == _lastSyntheticSendKeyVk && now <= _lastSyntheticSendKeyUntil;
             snapshotSettings = _settings.Copy();
         }
 
@@ -774,33 +1547,86 @@ public sealed class Dh4BuffEngine : IDisposable
             return Task.CompletedTask;
         }
 
+        if (sequenceActive && vk == VkEscape && !args.Control && !args.Shift && !args.Alt)
+        {
+            CancelCastAll("Cast sequence stopped (user action)");
+            return Task.CompletedTask;
+        }
+
+        if (_hotkeyMatcher.ShouldTrigger(snapshotSettings.CancelCastAllHotkey, vk, args.Control, args.Shift, args.Alt, now))
+        {
+            CancelCastAll("Cast sequence stopped (user action)");
+            return Task.CompletedTask;
+        }
+
         if (!snapshotSettings.PluginEnabled)
             return Task.CompletedTask;
 
-        if (_hotkeyMatcher.ShouldTrigger(snapshotSettings.CastNextUnifiedHotkey, vk, args.Control, args.Shift, args.Alt, now))
+        if (_hotkeyMatcher.ShouldTrigger(snapshotSettings.CastAllHotkey, vk, args.Control, args.Shift, args.Alt, now))
         {
-            TryCastNext(null, now);
+            StartOrToggleCastAll(null);
+        }
+        else if (_hotkeyMatcher.ShouldTrigger(snapshotSettings.CastAllEssentialHotkey, vk, args.Control, args.Shift, args.Alt, now))
+        {
+            StartOrToggleCastAll(BuffCategory.Essential);
+        }
+        else if (_hotkeyMatcher.ShouldTrigger(snapshotSettings.CastAllOptionalHotkey, vk, args.Control, args.Shift, args.Alt, now))
+        {
+            StartOrToggleCastAll(BuffCategory.Optional);
+        }
+        else if (_hotkeyMatcher.ShouldTrigger(snapshotSettings.CastAllPreFightHotkey, vk, args.Control, args.Shift, args.Alt, now))
+        {
+            StartOrToggleCastAll(BuffCategory.PreFight);
+        }
+        else if (snapshotSettings.SingleButtonCastAll
+            && _hotkeyMatcher.ShouldTrigger(snapshotSettings.CastNextUnifiedHotkey, vk, args.Control, args.Shift, args.Alt, now))
+        {
+            StartOrToggleCastAll(null, respectUnifiedScopeSettings: true);
+        }
+        else if (snapshotSettings.SingleButtonCastAll
+            && _hotkeyMatcher.ShouldTrigger(snapshotSettings.CastNextEssentialHotkey, vk, args.Control, args.Shift, args.Alt, now))
+        {
+            StartOrToggleCastAll(BuffCategory.Essential);
+        }
+        else if (snapshotSettings.SingleButtonCastAll
+            && _hotkeyMatcher.ShouldTrigger(snapshotSettings.CastNextOptionalHotkey, vk, args.Control, args.Shift, args.Alt, now))
+        {
+            StartOrToggleCastAll(BuffCategory.Optional);
+        }
+        else if (snapshotSettings.SingleButtonCastAll
+            && _hotkeyMatcher.ShouldTrigger(snapshotSettings.CastNextPreFightHotkey, vk, args.Control, args.Shift, args.Alt, now))
+        {
+            StartOrToggleCastAll(BuffCategory.PreFight);
+        }
+        else if (sequenceActive && snapshotSettings.StopCastAllOnUserAction && !isSyntheticSendKey)
+        {
+            CancelCastAll("Cast sequence stopped (user action)");
+        }
+        else if (_hotkeyMatcher.ShouldTrigger(snapshotSettings.CastNextUnifiedHotkey, vk, args.Control, args.Shift, args.Alt, now))
+        {
+            TryCastNext(null);
         }
         else if (_hotkeyMatcher.ShouldTrigger(snapshotSettings.CastNextEssentialHotkey, vk, args.Control, args.Shift, args.Alt, now))
         {
-            TryCastNext(BuffCategory.Essential, now);
+            TryCastNext(BuffCategory.Essential);
         }
         else if (_hotkeyMatcher.ShouldTrigger(snapshotSettings.CastNextOptionalHotkey, vk, args.Control, args.Shift, args.Alt, now))
         {
-            TryCastNext(BuffCategory.Optional, now);
+            TryCastNext(BuffCategory.Optional);
         }
         else if (_hotkeyMatcher.ShouldTrigger(snapshotSettings.CastNextPreFightHotkey, vk, args.Control, args.Shift, args.Alt, now))
         {
+            double prepNow = GetMonotonicNow();
             lock (_stateLock)
             {
-                if (!_queueEngine.IsPreFightArmed(now))
-                    _queueEngine.ArmPreFight(now, _settings.PreFightWindowSeconds);
+                if (!_queueEngine.IsPreFightArmed(prepNow))
+                    _queueEngine.ArmPreFight(prepNow, _settings.PreFightWindowSeconds);
             }
-            TryCastNext(BuffCategory.PreFight, now);
+            TryCastNext(BuffCategory.PreFight);
         }
         else if (_hotkeyMatcher.ShouldTrigger(snapshotSettings.SnoozeCurrentHotkey, vk, args.Control, args.Shift, args.Alt, now))
         {
-            SnoozePrimary(now);
+            SnoozePrimary();
         }
 
         return Task.CompletedTask;
@@ -919,7 +1745,13 @@ public sealed class Dh4BuffEngine : IDisposable
                 _lastCharacterId = hasValidCharId ? charId : null;
                 _lastServerName = server;
                 _lastCharacterName = charName;
+                _characterHasExtend = false;
+                _buildHasExtend = false;
+                _buildExtendDirty = true;
                 _settings = shared;
+                _progressBarActive = false;
+                _progressBarDeadline = double.NegativeInfinity;
+                ClearExpectedDispatchLocked();
                 _queueEngine.Reset();
                 _cooldowns.Reset();
                 _durationOverrides.Clear();
@@ -927,6 +1759,7 @@ public sealed class Dh4BuffEngine : IDisposable
                 _cachedHotbar = Array.Empty<IHotbarSlot>();
                 _lastHotbarRefreshMono = double.NegativeInfinity;
                 _lastActiveEffects = Array.Empty<ActiveBuffObservation>();
+                _lastActionMeta = null;
             }
 
             SettingsChanged?.Invoke(shared.Copy());
@@ -951,7 +1784,13 @@ public sealed class Dh4BuffEngine : IDisposable
                 _lastCharacterId = charId;
                 _lastServerName = server;
                 _lastCharacterName = charName;
+                _characterHasExtend = false;
+                _buildHasExtend = false;
+                _buildExtendDirty = true;
                 _settings = loaded;
+                _progressBarActive = false;
+                _progressBarDeadline = double.NegativeInfinity;
+                ClearExpectedDispatchLocked();
                 _queueEngine.Reset();
                 _cooldowns.Reset();
                 _durationOverrides.Clear();
@@ -959,6 +1798,7 @@ public sealed class Dh4BuffEngine : IDisposable
                 _cachedHotbar = Array.Empty<IHotbarSlot>();
                 _lastHotbarRefreshMono = double.NegativeInfinity;
                 _lastActiveEffects = Array.Empty<ActiveBuffObservation>();
+                _lastActionMeta = null;
             }
 
             SettingsChanged?.Invoke(loaded.Copy());
@@ -972,6 +1812,12 @@ public sealed class Dh4BuffEngine : IDisposable
             _lastCharacterName = charName;
             if (characterChanged)
             {
+                _characterHasExtend = false;
+                _buildHasExtend = false;
+                _buildExtendDirty = true;
+                _progressBarActive = false;
+                _progressBarDeadline = double.NegativeInfinity;
+                ClearExpectedDispatchLocked();
                 _queueEngine.Reset();
                 _cooldowns.Reset();
                 _durationOverrides.Clear();
@@ -979,6 +1825,7 @@ public sealed class Dh4BuffEngine : IDisposable
                 _cachedHotbar = Array.Empty<IHotbarSlot>();
                 _lastHotbarRefreshMono = double.NegativeInfinity;
                 _lastActiveEffects = Array.Empty<ActiveBuffObservation>();
+                _lastActionMeta = null;
             }
         }
     }
@@ -1128,6 +1975,33 @@ public sealed class Dh4BuffEngine : IDisposable
             if (instD.HasValue && double.IsFinite(instD.Value))
                 return instD.Value;
             return null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static int? TryReadEntityInt32Property(IEntity character, uint propId)
+    {
+        try
+        {
+            IProperty? prop = character.GetProperty(propId)
+                ?? character.PropertyCollection?.GetProperty(propId)
+                ?? character.InstanceProperties?.GetProperty(propId);
+            if (prop is IInt32Property i32 && i32.Int32Value.HasValue)
+                return i32.Int32Value.Value;
+            if (prop is IUInt32Property u32 && u32.UInt32Value.HasValue)
+                return unchecked((int)u32.UInt32Value.Value);
+            if (prop?.Value is int iv)
+                return iv;
+            if (prop?.Value is uint uv)
+                return unchecked((int)uv);
+            if (prop is not null && prop.RawUInt32 != 0)
+                return unchecked((int)prop.RawUInt32);
+
+            return character.InstanceProperties?.GetInt32PropertyValue(propId)
+                ?? character.PropertyCollection?.GetInt32PropertyValue(propId);
         }
         catch
         {
@@ -1299,6 +2173,8 @@ public sealed class Dh4BuffEngine : IDisposable
         knownCd = Math.Max(knownCd, ReadCooldownDurationProperty(props, PropCooldownDuration2));
         knownCd = Math.Max(knownCd, ReadCooldownDurationProperty(props, PropCooldownDuration3));
 
+        bool? supportsExtend = ResolveSupportsExtendFromWeenie(weenieDid, props);
+
         var info = new CachedWeenieInfo(
             name,
             isHarmful,
@@ -1307,7 +2183,8 @@ public sealed class Dh4BuffEngine : IDisposable
             sourceDid,
             durSec,
             timers.Count > 0 ? timers.ToArray() : null,
-            knownCd);
+            knownCd,
+            supportsExtend);
 
         lock (_stateLock)
         {
@@ -1560,7 +2437,7 @@ public sealed class Dh4BuffEngine : IDisposable
         }
     }
 
-    private Dictionary<string, ResolvedBuffActionMeta>? ResolveActionMetadata(double now)
+    private Dictionary<string, ResolvedBuffActionMeta>? ResolveActionMetadata(double now, IHotbarSlot[]? preloadedHotbar = null)
     {
         BuffDefinition[] buffs;
         lock (_stateLock)
@@ -1571,7 +2448,7 @@ public sealed class Dh4BuffEngine : IDisposable
         if (buffs.Length == 0)
             return null;
 
-        IHotbarSlot[] hotbar = GetHotbarCached(now);
+        IHotbarSlot[] hotbar = preloadedHotbar ?? GetHotbarCached(now);
         var map = new Dictionary<string, ResolvedBuffActionMeta>(buffs.Length, StringComparer.OrdinalIgnoreCase);
 
         for (int i = 0; i < buffs.Length; i++)
@@ -1592,14 +2469,15 @@ public sealed class Dh4BuffEngine : IDisposable
                     info?.CooldownTimerPropIds,
                     null,
                     0,
-                    info?.KnownCooldownSeconds ?? 0.0);
+                    info?.KnownCooldownSeconds ?? 0.0,
+                    info?.SupportsExtend);
             }
         }
 
         return map;
     }
 
-    private bool DispatchCastAction(BuffDefinition def, out string error, out ResolvedBuffActionMeta? meta)
+    private bool DispatchCastAction(BuffDefinition def, double? monotonicNowOverride, out string error, out ResolvedBuffActionMeta? meta)
     {
         error = "";
         meta = null;
@@ -1612,7 +2490,8 @@ public sealed class Dh4BuffEngine : IDisposable
             return false;
         }
 
-        IHotbarSlot[] hotbar = GetHotbarCached(GetMonotonicNow(), forceRefresh: true);
+        double hotbarNow = monotonicNowOverride ?? GetMonotonicNow();
+        IHotbarSlot[] hotbar = GetHotbarCached(hotbarNow, forceRefresh: true);
         if (!TryFindHotbarSlot(hotbar, def.Hotbar, def.Slot, out IHotbarSlot? slot) || slot is null)
         {
             error = $"Hotbar {def.Hotbar} Slot {def.Slot} not found.";
@@ -1640,6 +2519,14 @@ public sealed class Dh4BuffEngine : IDisposable
             return false;
         }
 
+        double sendNow = monotonicNowOverride ?? GetMonotonicNow();
+        lock (_stateLock)
+        {
+            _lastSyntheticSendKeyVk = hotkey.Key;
+            _lastSyntheticSendKeyUntil = sendNow + SyntheticSendKeyGuardSeconds;
+            _ignoreUserInputUntil = Math.Max(_ignoreUserInputUntil, sendNow + DispatchInputGuardSeconds);
+        }
+
         try
         {
             _data.SendKey(hotkey);
@@ -1650,6 +2537,13 @@ public sealed class Dh4BuffEngine : IDisposable
             return false;
         }
 
+        double postSendNow = monotonicNowOverride ?? GetMonotonicNow();
+        lock (_stateLock)
+        {
+            _lastSyntheticSendKeyUntil = Math.Max(_lastSyntheticSendKeyUntil, postSendNow + SyntheticSendKeyGuardSeconds);
+            _ignoreUserInputUntil = Math.Max(_ignoreUserInputUntil, postSendNow + DispatchInputGuardSeconds);
+        }
+
         uint resolvedDid = slot.ReferenceDid > 0 ? slot.ReferenceDid : def.ActionDid;
         CachedWeenieInfo? info = resolvedDid > 0 ? GetWeenieInfoCached(resolvedDid) : null;
         meta = new ResolvedBuffActionMeta(
@@ -1657,7 +2551,8 @@ public sealed class Dh4BuffEngine : IDisposable
             info?.CooldownTimerPropIds,
             null,
             0,
-            info?.KnownCooldownSeconds ?? 0.0);
+            info?.KnownCooldownSeconds ?? 0.0,
+            info?.SupportsExtend);
 
         return true;
     }
@@ -1773,8 +2668,439 @@ public sealed class Dh4BuffEngine : IDisposable
         return $"{snap.StatusLine} | {primary}";
     }
 
+    private string? ResolveBuffIdByToken(string token)
+    {
+        if (string.IsNullOrWhiteSpace(token))
+            return null;
+
+        BuffDefinition[] buffs;
+        lock (_stateLock)
+        {
+            buffs = _settings.Buffs;
+        }
+
+        if (buffs.Length == 0)
+            return null;
+
+        string trimmed = token.Trim();
+        if (int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out int oneBased)
+            && oneBased >= 1 && oneBased <= buffs.Length)
+        {
+            return buffs[oneBased - 1].Id;
+        }
+
+        for (int i = 0; i < buffs.Length; i++)
+        {
+            if (string.Equals(buffs[i].Id, trimmed, StringComparison.OrdinalIgnoreCase))
+                return buffs[i].Id;
+        }
+
+        for (int i = 0; i < buffs.Length; i++)
+        {
+            if (string.Equals(buffs[i].DisplayName, trimmed, StringComparison.OrdinalIgnoreCase))
+                return buffs[i].Id;
+        }
+
+        string normTarget = BuffEffectMatcher.NormalizeBuffName(trimmed);
+        if (normTarget.Length > 0)
+        {
+            for (int i = 0; i < buffs.Length; i++)
+            {
+                if (string.Equals(BuffEffectMatcher.NormalizeBuffName(buffs[i].DisplayName), normTarget, StringComparison.Ordinal))
+                    return buffs[i].Id;
+            }
+        }
+
+        string? uniquePrefix = null;
+        for (int i = 0; i < buffs.Length; i++)
+        {
+            if (buffs[i].DisplayName.StartsWith(trimmed, StringComparison.OrdinalIgnoreCase)
+                || buffs[i].Id.StartsWith(trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                if (uniquePrefix is not null)
+                    return null;
+                uniquePrefix = buffs[i].Id;
+            }
+        }
+
+        return uniquePrefix;
+    }
+
+    private bool DetectCharacterHasExtend(IEntity? character, IHotbarSlot[] hotbar)
+    {
+        ulong? charId;
+        bool buildDirty;
+        bool cachedBuildHasExtend;
+        lock (_stateLock)
+        {
+            charId = _lastCharacterId;
+            buildDirty = _buildExtendDirty;
+            cachedBuildHasExtend = _buildHasExtend;
+        }
+
+        if (charId is not (> 0 and < ulong.MaxValue))
+        {
+            try { charId = _data.GetCurrentCharacterId(); }
+            catch { charId = null; }
+        }
+
+        if (charId is not (> 0 and < ulong.MaxValue))
+            return false;
+
+        // 1. Authoritative self-entity property 0x1000203D (Feat_Metamagic_Extend) > 0
+        bool selfEntityHasExtend = character is not null
+            && (TryReadEntityInt32Property(character, PropFeatMetamagicExtend) ?? 0) > 0;
+        if (!selfEntityHasExtend)
+        {
+            try
+            {
+                IProperty? entityProp = _data.GetEntityProperty(charId.Value, PropFeatMetamagicExtend);
+                if (entityProp is not null && TryReadPositiveUInt(entityProp))
+                    selfEntityHasExtend = true;
+            }
+            catch
+            {
+                // Ignore if GetEntityProperty is unavailable.
+            }
+        }
+
+        // 2. Cached character build feat arrays + enhancement/destiny/reaper trees
+        bool buildHasExtend = cachedBuildHasExtend;
+        if (buildDirty)
+        {
+            buildHasExtend = EvaluateBuildHasExtend(charId.Value, character);
+            lock (_stateLock)
+            {
+                if (_lastCharacterId == charId)
+                {
+                    _buildHasExtend = buildHasExtend;
+                    _buildExtendDirty = false;
+                }
+            }
+        }
+
+        // 3. Hotbar shortcut referencing Extend Spell / Improved Extend Spell or feat with 0x1000204D bit 0x1
+        bool hotbarHasExtend = false;
+        if (hotbar is { Length: > 0 })
+        {
+            for (int i = 0; i < hotbar.Length; i++)
+            {
+                var slot = hotbar[i];
+                if (slot is null || slot.ItemIid != 0 || slot.ShortcutType == WeaponSetShortcutType || slot.ReferenceDid == 0)
+                    continue;
+                if (IsExtendGrantingFeatDid(slot.ReferenceDid))
+                {
+                    hotbarHasExtend = true;
+                    break;
+                }
+            }
+        }
+
+        return selfEntityHasExtend || buildHasExtend || hotbarHasExtend;
+    }
+
+    private bool EvaluateBuildHasExtend(ulong charId, IEntity? character)
+    {
+        var featDids = new HashSet<uint>();
+        try
+        {
+            IPropertyCollection? buildProps = _data.GetCharacterBuildData(charId);
+            if (buildProps is not null)
+            {
+                if ((buildProps.GetInt32PropertyValue(PropFeatMetamagicExtend) ?? 0) > 0)
+                    return true;
+                CollectFeatDidsFromProperties(buildProps, featDids, depth: 0);
+            }
+        }
+        catch
+        {
+            // Ignore unavailable build data.
+        }
+
+        try
+        {
+            if (character?.PropertyCollection is { } charProps)
+                CollectFeatDidsFromProperties(charProps, featDids, depth: 0);
+            if (character?.InstanceProperties is { } instProps)
+                CollectFeatDidsFromProperties(instProps, featDids, depth: 0);
+        }
+        catch
+        {
+            // Ignore entity property collection errors.
+        }
+
+        foreach (uint featDid in featDids)
+        {
+            if (IsExtendGrantingFeatDid(featDid))
+                return true;
+        }
+
+        if (TreesGrantExtend(() => _data.Enhancements)
+            || TreesGrantExtend(() => _data.DestinyTrees)
+            || TreesGrantExtend(() => _data.ReaperTrees))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private bool TreesGrantExtend(Func<IReadOnlyCollection<IEnhancementTree>?> getter)
+    {
+        IReadOnlyCollection<IEnhancementTree>? trees;
+        try { trees = getter(); }
+        catch { return false; }
+
+        if (trees is null)
+            return false;
+
+        foreach (var tree in trees)
+        {
+            if (tree?.SelectedEnhancements is null)
+                continue;
+            foreach (uint enhDid in tree.SelectedEnhancements)
+            {
+                if (enhDid == 0)
+                    continue;
+                if (IsExtendGrantingFeatDid(enhDid))
+                    return true;
+
+                try
+                {
+                    IPropertyCollection? props = _data.GetWeenieProperties(enhDid);
+                    if (props is null)
+                        continue;
+                    uint? cellFeat = ReadPropertyIdRef(props, PropEnhancementCellFeat)
+                        ?? ReadPropertyIdRef(props, PropFeat);
+                    if (cellFeat is > 0 && IsExtendGrantingFeatDid(cellFeat.Value))
+                        return true;
+                    IArrayProperty? arr = props.GetArrayProperty(PropEnhancementCellFeatArray);
+                    if (arr?.Properties is not null)
+                    {
+                        foreach (var item in arr.Properties)
+                        {
+                            if (item is null) continue;
+                            uint? itemDid = ExtractDidFromProperty(item);
+                            if (itemDid is > 0 && IsExtendGrantingFeatDid(itemDid.Value))
+                                return true;
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private bool IsExtendGrantingFeatDid(uint did)
+    {
+        if (did is ExtendSpellFeatDid or ImprovedExtendSpellFeatDid)
+            return true;
+        if (did == 0)
+            return false;
+
+        try
+        {
+            IPropertyCollection? props = _data.GetWeenieProperties(did);
+            if (props is null)
+                return false;
+            return TryReadBitFieldFlag(props, PropFeatMetamagicFlags, MetamagicHelper.MetamagicExtendMask) == true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private bool? ResolveSupportsExtendFromWeenie(uint rootDid, IPropertyCollection rootProps)
+    {
+        uint currentDid = rootDid;
+        IPropertyCollection? props = rootProps;
+        Span<uint> visited = stackalloc uint[4];
+        int visitedCount = 0;
+
+        for (int hop = 0; hop < 4 && currentDid != 0 && props is not null; hop++)
+        {
+            bool seen = false;
+            for (int v = 0; v < visitedCount; v++)
+            {
+                if (visited[v] == currentDid)
+                {
+                    seen = true;
+                    break;
+                }
+            }
+            if (seen)
+                break;
+            visited[visitedCount++] = currentDid;
+
+            if (TryReadBitFieldFlag(props, PropSpellMetamagicFlags, MetamagicHelper.MetamagicExtendMask) == true)
+                return true;
+
+            uint nextDid = ReadPropertyIdRef(props, PropUsageActionDid)
+                ?? ReadPropertyIdRef(props, PropSpellMaster)
+                ?? 0u;
+            if (nextDid == 0 || nextDid == currentDid)
+                break;
+
+            currentDid = nextDid;
+            try { props = _data.GetWeenieProperties(currentDid); }
+            catch { props = null; }
+        }
+
+        return false;
+    }
+
+    private static bool? TryReadBitFieldFlag(IPropertyCollection props, uint propId, uint bitMask)
+    {
+        try
+        {
+            IBitFieldProperty? bfp = props.GetBitFieldProperty(propId);
+            if (bfp is null && props.GetProperty(propId) is IBitFieldProperty rawBfp)
+                bfp = rawBfp;
+            if (bfp is not null)
+            {
+                if (bfp.RawValue is ulong rawVal)
+                    return (rawVal & bitMask) != 0;
+                try
+                {
+                    if (bfp.HasEnumFlag(bitMask))
+                        return true;
+                }
+                catch
+                {
+                }
+                return false;
+            }
+
+            IProperty? raw = props.GetProperty(propId);
+            if (raw is IInt32Property i32 && i32.Int32Value.HasValue)
+                return (i32.Int32Value.Value & (int)bitMask) != 0;
+            if (raw is IUInt32Property u32 && u32.UInt32Value.HasValue)
+                return (u32.UInt32Value.Value & bitMask) != 0;
+            if (raw?.Value is ulong ulv) return (ulv & bitMask) != 0;
+            if (raw?.Value is long lv) return (lv & bitMask) != 0;
+            if (raw?.Value is int iv) return (iv & (int)bitMask) != 0;
+            if (raw?.Value is uint uv) return (uv & bitMask) != 0;
+
+            int? iVal = props.GetInt32PropertyValue(propId);
+            if (iVal.HasValue)
+                return (iVal.Value & (int)bitMask) != 0;
+            uint? uVal = props.GetUInt32PropertyValue(propId);
+            if (uVal.HasValue)
+                return (uVal.Value & bitMask) != 0;
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void CollectFeatDidsFromProperties(IPropertyCollection props, HashSet<uint> target, int depth)
+    {
+        if (props?.Properties is null || depth > 4)
+            return;
+
+        foreach (var kv in props.Properties)
+        {
+            IProperty? prop = kv.Value;
+            if (prop is null)
+                continue;
+            uint pid = prop.PropertyId != 0 ? prop.PropertyId : kv.Key;
+            CollectFeatDidsFromProperty(pid, prop, target, depth);
+        }
+    }
+
+    private static void CollectFeatDidsFromArray(IArrayProperty arr, HashSet<uint> target, int depth)
+    {
+        if (arr.Properties is null || depth > 4)
+            return;
+
+        foreach (var prop in arr.Properties)
+        {
+            if (prop is null)
+                continue;
+            CollectFeatDidsFromProperty(prop.PropertyId, prop, target, depth);
+        }
+    }
+
+    private static void CollectFeatDidsFromProperty(uint pid, IProperty prop, HashSet<uint> target, int depth)
+    {
+        if (pid is PropGrantedFeat or PropAdvancementFeat or PropAdvancementGrsFeatTrained or PropFeat)
+        {
+            uint? did = ExtractDidFromProperty(prop);
+            if (did is > 0)
+                target.Add(did.Value);
+        }
+        else if (pid is PropGrantedFeatArray or PropAdvancementFeatArray or PropFeatList1 or PropFeatList2)
+        {
+            if (prop is IArrayProperty arr)
+                CollectAllDidsInFeatArray(arr, target, depth + 1);
+            else if (ExtractDidFromProperty(prop) is > 0 and uint d)
+                target.Add(d);
+        }
+        else if (prop is IArrayProperty nested && depth < 3)
+        {
+            CollectFeatDidsFromArray(nested, target, depth + 1);
+        }
+    }
+
+    private static void CollectAllDidsInFeatArray(IArrayProperty arr, HashSet<uint> target, int depth)
+    {
+        if (arr.Properties is null || depth > 5)
+            return;
+
+        foreach (var item in arr.Properties)
+        {
+            if (item is null) continue;
+            if (item is IArrayProperty nested)
+                CollectAllDidsInFeatArray(nested, target, depth + 1);
+            else if (ExtractDidFromProperty(item) is > 0 and uint did)
+                target.Add(did);
+        }
+    }
+
+    private static uint? ExtractDidFromProperty(IProperty prop)
+    {
+        if (prop is IUInt32Property u32 && u32.UInt32Value is > 0)
+            return u32.UInt32Value;
+        if (prop is IInt32Property i32 && i32.Int32Value is > 0)
+            return unchecked((uint)i32.Int32Value.Value);
+        if (prop.RawUInt32 > 0)
+            return prop.RawUInt32;
+        if (prop is IArrayProperty nested)
+        {
+            uint? direct = ReadPropertyIdRef(nested, PropEnhancementCellFeat)
+                ?? ReadPropertyIdRef(nested, PropFeat)
+                ?? ReadPropertyIdRef(nested, PropUsageActionDid);
+            if (direct is > 0)
+                return direct;
+            if (nested.Properties is not null)
+            {
+                foreach (var child in nested.Properties)
+                {
+                    if (child is null) continue;
+                    uint? childDid = ExtractDidFromProperty(child);
+                    if (childDid is > 0)
+                        return childDid;
+                }
+            }
+        }
+
+        return prop.Value switch
+        {
+            uint u when u > 0 => u,
+            int iv when iv > 0 => unchecked((uint)iv),
+            _ => null
+        };
+    }
+
     private static string FormatHelpText() =>
-        "/bb status | cast | core | opt | prep [off|cast] | snooze [clear] | town [on|off] | hud [on|off|pill|strip|reset] | theme [eberron|cannith|feywild] | help";
+        "/bb status | cast | castall [core|opt|prep] | single [on|off] | stop | extend <buff|index> <on|off|std> | retry <sec> | delay <sec> | gcd <sec> | core | opt | prep [off|cast] | snooze [clear] | town [on|off] | hud [on|off|pill|strip|radial|autohide [on|off]|reset] | theme [eberron|cannith|feywild] | help";
 
     private void RaiseStatus(string message) => StatusMessageRaised?.Invoke(message);
 
@@ -1819,7 +3145,8 @@ public sealed class Dh4BuffEngine : IDisposable
         uint SourceDid,
         double? DurationSeconds,
         uint[]? CooldownTimerPropIds,
-        double KnownCooldownSeconds);
+        double KnownCooldownSeconds,
+        bool? SupportsExtend = null);
 
     private sealed record DurationOverride(
         double RemainingAtSample,

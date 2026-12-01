@@ -15,7 +15,8 @@ public enum BuffCategory
 public enum HudDisplayStyle
 {
     CompactPill = 0,
-    ChipStrip = 1
+    ChipStrip = 1,
+    RadialRing = 2
 }
 
 public enum UiTheme
@@ -44,6 +45,109 @@ public enum CastReadinessKind
     PendingCast = 4,
     Snoozed = 5,
     Unconfigured = 6
+}
+
+public enum BuffExtendMode
+{
+    Standard = 0,
+    AlwaysOn = 1,
+    AlwaysOff = 2
+}
+
+public static class BuffExtendModeExtensions
+{
+    public static string ShortLabel(this BuffExtendMode mode) => mode switch
+    {
+        BuffExtendMode.AlwaysOn => "On",
+        BuffExtendMode.AlwaysOff => "Off",
+        _ => "Std"
+    };
+
+    public static string DisplayName(this BuffExtendMode mode) => mode switch
+    {
+        BuffExtendMode.AlwaysOn => "Always On",
+        BuffExtendMode.AlwaysOff => "Always Off",
+        _ => "Standard (Global)"
+    };
+
+    public static bool TryParse(string? raw, out BuffExtendMode mode)
+    {
+        mode = BuffExtendMode.Standard;
+        if (string.IsNullOrWhiteSpace(raw))
+            return false;
+
+        switch (raw.Trim().ToLowerInvariant())
+        {
+            case "std":
+            case "standard":
+            case "default":
+            case "global":
+            case "auto":
+                mode = BuffExtendMode.Standard;
+                return true;
+            case "on":
+            case "alwayson":
+            case "always-on":
+            case "always_on":
+            case "true":
+            case "1":
+                mode = BuffExtendMode.AlwaysOn;
+                return true;
+            case "off":
+            case "alwaysoff":
+            case "always-off":
+            case "always_off":
+            case "false":
+            case "0":
+                mode = BuffExtendMode.AlwaysOff;
+                return true;
+            default:
+                return false;
+        }
+    }
+}
+
+public static class MetamagicHelper
+{
+    public const ushort MetamagicExtendMask = 0x0001;
+
+    public static (ushort On, ushort Off) ComputeHotbarMetamagicsForExtend(
+        ushort currentOn,
+        ushort currentOff,
+        BuffExtendMode mode)
+    {
+        ushort on;
+        ushort off;
+        switch (mode)
+        {
+            case BuffExtendMode.AlwaysOn:
+                on = (ushort)(currentOn | MetamagicExtendMask);
+                off = (ushort)((currentOff & ~MetamagicExtendMask) & ~on);
+                break;
+            case BuffExtendMode.AlwaysOff:
+                on = (ushort)(currentOn & ~MetamagicExtendMask);
+                off = (ushort)((currentOff | MetamagicExtendMask) & ~on);
+                break;
+            default:
+                on = (ushort)(currentOn & ~MetamagicExtendMask);
+                off = (ushort)((currentOff & ~MetamagicExtendMask) & ~on);
+                break;
+        }
+
+        return (on, off);
+    }
+
+    public static BuffExtendMode ReadExtendModeFromHotbar(ushort metamagicsOn, ushort metamagicsOff)
+    {
+        if ((metamagicsOn & MetamagicExtendMask) != 0)
+            return BuffExtendMode.AlwaysOn;
+        if ((metamagicsOff & MetamagicExtendMask) != 0)
+            return BuffExtendMode.AlwaysOff;
+        return BuffExtendMode.Standard;
+    }
+
+    public static bool HotbarMatchesExtendMode(ushort metamagicsOn, ushort metamagicsOff, BuffExtendMode mode) =>
+        ReadExtendModeFromHotbar(metamagicsOn, metamagicsOff) == mode && (metamagicsOn & metamagicsOff) == 0;
 }
 
 public static class BuffCategoryExtensions
@@ -394,7 +498,9 @@ public sealed record BuffDefinition(
     int[]? EffectDids = null,
     double EarlyRefreshSeconds = 0.0,
     double CooldownOverrideSeconds = 0.0,
-    bool Enabled = true)
+    bool Enabled = true,
+    double CastAnimationOverrideSeconds = 0.0,
+    BuffExtendMode ExtendMode = BuffExtendMode.Standard)
 {
     public const int MaxEffectDids = 16;
 
@@ -427,6 +533,10 @@ public sealed record BuffDefinition(
         double cdOverride = double.IsFinite(CooldownOverrideSeconds)
             ? Math.Clamp(Math.Round(CooldownOverrideSeconds, 2), 0.0, 3600.0)
             : 0.0;
+        double animOverride = double.IsFinite(CastAnimationOverrideSeconds)
+            ? Math.Clamp(Math.Round(CastAnimationOverrideSeconds, 2), 0.0, 6.0)
+            : 0.0;
+        BuffExtendMode extendMode = Enum.IsDefined(ExtendMode) ? ExtendMode : BuffExtendMode.Standard;
 
         int[] normalizedDids = NormalizeEffectDids(EffectDids);
 
@@ -440,7 +550,9 @@ public sealed record BuffDefinition(
             normalizedDids,
             earlyRefresh,
             cdOverride,
-            Enabled);
+            Enabled,
+            animOverride,
+            extendMode);
     }
 
     public BuffDefinition DeepCopy() => Normalize();
@@ -544,7 +656,8 @@ public sealed record ResolvedBuffActionMeta(
     uint[]? CooldownTimerPropIds = null,
     uint? ChargePropId = null,
     int SpellPointCost = 0,
-    double KnownCooldownSeconds = 0.0);
+    double KnownCooldownSeconds = 0.0,
+    bool? SupportsExtend = null);
 
 public sealed record BuffRuntimeStatus(
     BuffDefinition Definition,
@@ -558,13 +671,22 @@ public sealed record BuffRuntimeStatus(
     int? ChargesRemaining,
     double SnoozeRemainingSeconds,
     double PendingCastRemainingSeconds,
-    string MatchedEffectName);
+    string MatchedEffectName,
+    bool IsPaused = false);
 
 public sealed record QueuedBuffItem(
     BuffRuntimeStatus Status,
     int QueueIndex,
     bool IsActionableNow,
     string ReasonText);
+
+public sealed record CastSequenceState(
+    bool Active,
+    BuffCategory? CategoryFilter,
+    int CastCount,
+    int RemainingCount,
+    string StatusText,
+    double NextCastWaitSeconds);
 
 public sealed record BuffHudSnapshot(
     bool Visible,
@@ -583,7 +705,11 @@ public sealed record BuffHudSnapshot(
     double EssentialNewlyExpiredAt,
     bool ShouldPulseBorder,
     double PulseAlpha,
-    string StatusLine);
+    string StatusLine,
+    double GlobalCooldownRemainingSeconds = 0.0,
+    bool IsActivelyCasting = false,
+    CastSequenceState? CastSequence = null,
+    bool CharacterHasExtend = false);
 
 public sealed record CastSelectionResult(
     QueuedBuffItem? Item,
@@ -593,6 +719,13 @@ public sealed class BuffCooldownTracker
 {
     public const uint ChargePropUsesRemaining = 0x10002253u;
     public const uint ChargePropChargesRemaining = 0x100041BDu;
+    public const uint SpellGlobalCooldownTimerPropId = 0x10001DCEu;
+    public const uint ActionGlobalCooldownTimerPropId = 0x10001DCFu;
+    public const uint SpellCastStagePropId = 0x10000B7Bu;
+    public const uint ActionCurrentEffectStagePropId = 0x10001A79u;
+    public const uint ActionHoldDurationPropId = 0x10001B0Au;
+    public const double ProgressBarSafetyCapSeconds = 10.0;
+    public const double GlobalGateEpsilonSeconds = 0.05;
     public const double DefaultPendingCastGraceSeconds = 2.2;
     public const double DefaultSnoozeSeconds = 60.0;
     public const double MaxServerProjectionSeconds = 30.0;
@@ -612,6 +745,18 @@ public sealed class BuffCooldownTracker
 
     private double _lastServerTimestamp;
     private double _lastServerSampleMono;
+
+    // Global Cast Gate state (server GCD timers + server cast/effect stages + progress bar + local animation/GCD floor)
+    private double _serverSpellGcdExpiry;
+    private double _serverActionGcdExpiry;
+    private double _lastGlobalServerNow;
+    private double _lastGlobalSampleMono;
+    private int? _spellCastStage;
+    private int? _actionEffectStage;
+    private bool _progressBarActive;
+    private double _progressBarStartedAt = double.NegativeInfinity;
+    private double _localAnimationUntil;
+    private double _localGcdFloorUntil;
 
     public void RecordLocalCooldown(int hotbar1, int slot1, uint actionDid, double cooldownSeconds, double now)
     {
@@ -832,6 +977,188 @@ public sealed class BuffCooldownTracker
         return CastReadinessKind.Ready;
     }
 
+    public static bool IsSpellCastingStage(int? spellCastStage) => spellCastStage is > 0;
+
+    public static bool IsActionAnimatingStage(int? actionEffectStage) =>
+        actionEffectStage is 1 or 2 or 4 or 6 or 7 or 8 or 9;
+
+    public void UpdateGlobalCastState(
+        double serverSpellGcdExpiry,
+        double serverActionGcdExpiry,
+        double serverNow,
+        int? spellCastStage,
+        int? actionEffectStage,
+        bool progressActive,
+        double monotonicNow)
+    {
+        double now = double.IsFinite(monotonicNow) ? monotonicNow : 0.0;
+
+        if (double.IsFinite(serverNow) && serverNow > 0.0)
+        {
+            _lastGlobalServerNow = serverNow;
+            _lastGlobalSampleMono = now;
+            _serverSpellGcdExpiry = double.IsFinite(serverSpellGcdExpiry) && serverSpellGcdExpiry > 0.0
+                ? serverSpellGcdExpiry
+                : 0.0;
+            _serverActionGcdExpiry = double.IsFinite(serverActionGcdExpiry) && serverActionGcdExpiry > 0.0
+                ? serverActionGcdExpiry
+                : 0.0;
+        }
+        else
+        {
+            if (double.IsFinite(serverSpellGcdExpiry) && serverSpellGcdExpiry <= 0.0)
+                _serverSpellGcdExpiry = 0.0;
+            if (double.IsFinite(serverActionGcdExpiry) && serverActionGcdExpiry <= 0.0)
+                _serverActionGcdExpiry = 0.0;
+        }
+
+        _spellCastStage = spellCastStage;
+        _actionEffectStage = actionEffectStage;
+
+        SetProgressBarActive(progressActive, now);
+    }
+
+    public void SetProgressBarActive(bool active, double monotonicNow)
+    {
+        double now = double.IsFinite(monotonicNow) ? monotonicNow : 0.0;
+        if (active)
+        {
+            if (!_progressBarActive)
+            {
+                _progressBarActive = true;
+                _progressBarStartedAt = now;
+            }
+            else if (double.IsFinite(_progressBarStartedAt) && (now - _progressBarStartedAt) >= ProgressBarSafetyCapSeconds)
+            {
+                // 10.0s safety cap so a missed OnProgressStop can never wedge the global cast gate.
+                _progressBarActive = false;
+                _progressBarStartedAt = double.NegativeInfinity;
+            }
+        }
+        else
+        {
+            _progressBarActive = false;
+            _progressBarStartedAt = double.NegativeInfinity;
+        }
+    }
+
+    public void RecordGlobalCastStarted(double monotonicNow, double animationDelaySeconds, double gcdFloorSeconds)
+    {
+        if (!double.IsFinite(monotonicNow))
+            return;
+
+        if (double.IsFinite(animationDelaySeconds) && animationDelaySeconds > 0.0)
+        {
+            double animUntil = monotonicNow + Math.Clamp(animationDelaySeconds, 0.0, 6.0);
+            if (animUntil > _localAnimationUntil)
+                _localAnimationUntil = animUntil;
+        }
+
+        if (double.IsFinite(gcdFloorSeconds) && gcdFloorSeconds > 0.0)
+        {
+            double gcdUntil = monotonicNow + Math.Clamp(gcdFloorSeconds, 0.0, 3.0);
+            if (gcdUntil > _localGcdFloorUntil)
+                _localGcdFloorUntil = gcdUntil;
+        }
+    }
+
+    public double LastServerSpellGcdExpiry => _serverSpellGcdExpiry;
+    public double LastServerActionGcdExpiry => _serverActionGcdExpiry;
+
+    public bool IsServerCastAndGcdClear(double monotonicNow)
+    {
+        if (IsActivelyCasting(monotonicNow))
+            return false;
+
+        ComputeGlobalTimers(monotonicNow, out double serverSpellGcdRem, out double serverActionGcdRem, out _, out _);
+        return Math.Max(serverSpellGcdRem, serverActionGcdRem) <= GlobalGateEpsilonSeconds;
+    }
+
+    public bool HasActiveServerGcdJump(double baselineSpellExpiry, double baselineActionExpiry, double monotonicNow)
+    {
+        ComputeGlobalTimers(monotonicNow, out double serverSpellGcdRem, out double serverActionGcdRem, out _, out _);
+        bool spellJumped = serverSpellGcdRem > GlobalGateEpsilonSeconds
+            && _serverSpellGcdExpiry > baselineSpellExpiry + GlobalGateEpsilonSeconds;
+        bool actionJumped = serverActionGcdRem > GlobalGateEpsilonSeconds
+            && _serverActionGcdExpiry > baselineActionExpiry + GlobalGateEpsilonSeconds;
+        return spellJumped || actionJumped;
+    }
+
+    public bool IsActivelyCasting(double monotonicNow)
+    {
+        double now = double.IsFinite(monotonicNow) ? monotonicNow : 0.0;
+        bool progressStillActive = _progressBarActive
+            && double.IsFinite(_progressBarStartedAt)
+            && (now - _progressBarStartedAt) < ProgressBarSafetyCapSeconds;
+        return IsSpellCastingStage(_spellCastStage)
+            || IsActionAnimatingStage(_actionEffectStage)
+            || progressStillActive;
+    }
+
+    public double GetGlobalCooldownRemaining(double monotonicNow)
+    {
+        ComputeGlobalTimers(monotonicNow, out double serverSpellGcdRem, out double serverActionGcdRem, out double localAnimRem, out double localGcdFloorRem);
+        double maxRem = Math.Max(Math.Max(serverSpellGcdRem, serverActionGcdRem), Math.Max(localAnimRem, localGcdFloorRem));
+        return maxRem > GlobalGateEpsilonSeconds ? maxRem : 0.0;
+    }
+
+    public (bool CanCastNow, double WaitSeconds, string Reason) EvaluateGlobalCastGate(double monotonicNow)
+    {
+        double now = double.IsFinite(monotonicNow) ? monotonicNow : 0.0;
+        ComputeGlobalTimers(now, out double serverSpellGcdRem, out double serverActionGcdRem, out double localAnimRem, out double localGcdFloorRem);
+
+        double serverGcdRem = Math.Max(serverSpellGcdRem, serverActionGcdRem);
+        double maxTimerRem = Math.Max(Math.Max(serverGcdRem, localAnimRem), localGcdFloorRem);
+
+        if (IsActivelyCasting(now))
+        {
+            double wait = maxTimerRem > GlobalGateEpsilonSeconds ? maxTimerRem : 0.2;
+            return (false, wait, "Casting...");
+        }
+
+        if (maxTimerRem > GlobalGateEpsilonSeconds)
+        {
+            string reason;
+            if (serverGcdRem >= localAnimRem && serverGcdRem >= localGcdFloorRem)
+                reason = string.Create(CultureInfo.InvariantCulture, $"GCD {serverGcdRem:0.0}s");
+            else if (localAnimRem >= localGcdFloorRem)
+                reason = string.Create(CultureInfo.InvariantCulture, $"Animation {localAnimRem:0.0}s");
+            else
+                reason = string.Create(CultureInfo.InvariantCulture, $"GCD {localGcdFloorRem:0.0}s");
+
+            return (false, maxTimerRem, reason);
+        }
+
+        return (true, 0.0, "");
+    }
+
+    private void ComputeGlobalTimers(
+        double monotonicNow,
+        out double serverSpellGcdRem,
+        out double serverActionGcdRem,
+        out double localAnimRem,
+        out double localGcdFloorRem)
+    {
+        double now = double.IsFinite(monotonicNow) ? monotonicNow : 0.0;
+        serverSpellGcdRem = 0.0;
+        serverActionGcdRem = 0.0;
+
+        if (_lastGlobalServerNow > 0.0)
+        {
+            double elapsed = now > _lastGlobalSampleMono
+                ? Math.Min(now - _lastGlobalSampleMono, MaxServerProjectionSeconds)
+                : 0.0;
+            double serverNow = _lastGlobalServerNow + elapsed;
+            if (_serverSpellGcdExpiry > serverNow)
+                serverSpellGcdRem = _serverSpellGcdExpiry - serverNow;
+            if (_serverActionGcdExpiry > serverNow)
+                serverActionGcdRem = _serverActionGcdExpiry - serverNow;
+        }
+
+        localAnimRem = _localAnimationUntil > now ? _localAnimationUntil - now : 0.0;
+        localGcdFloorRem = _localGcdFloorUntil > now ? _localGcdFloorUntil - now : 0.0;
+    }
+
     public void Reset()
     {
         _localHotbarUntil.Clear();
@@ -847,6 +1174,16 @@ public sealed class BuffCooldownTracker
         _snoozeUntil.Clear();
         _lastServerTimestamp = 0.0;
         _lastServerSampleMono = 0.0;
+        _serverSpellGcdExpiry = 0.0;
+        _serverActionGcdExpiry = 0.0;
+        _lastGlobalServerNow = 0.0;
+        _lastGlobalSampleMono = 0.0;
+        _spellCastStage = null;
+        _actionEffectStage = null;
+        _progressBarActive = false;
+        _progressBarStartedAt = double.NegativeInfinity;
+        _localAnimationUntil = 0.0;
+        _localGcdFloorUntil = 0.0;
     }
 
     private double ComputeCooldownRemaining(BuffDefinition def, ResolvedBuffActionMeta? meta, double now)

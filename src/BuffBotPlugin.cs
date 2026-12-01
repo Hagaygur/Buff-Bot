@@ -57,10 +57,19 @@ public sealed class BuffBotPlugin : IDdoPlugin
         _engine = new Dh4BuffEngine(gameDataProvider, folder, startPolling: true);
 
         _overlayForm = new BuffOverlayForm(
-            onCastPrimary: () => _engine?.TryCastNext(),
+            onCastPrimary: () =>
+            {
+                if (_engine is null)
+                    return;
+                if (_engine.GetSettingsSnapshot().SingleButtonCastAll)
+                    _engine.StartOrToggleCastAll(categoryFilter: null, respectUnifiedScopeSettings: true);
+                else
+                    _engine.TryCastNext();
+            },
             onSnoozePrimary: () => _engine?.SnoozePrimary(),
             onTogglePreFight: () => _engine?.TogglePreFight(),
-            onPositionCommitted: (nx, ny) => _engine?.SaveHudPosition(nx, ny));
+            onPositionCommitted: (nx, ny) => _engine?.SaveHudPosition(nx, ny),
+            onCancelCastAll: () => _engine?.CancelCastAll("Cancelled from overlay"));
 
         _configControl = new BuffConfigControl(
             _engine,

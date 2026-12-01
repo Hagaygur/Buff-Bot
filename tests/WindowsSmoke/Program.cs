@@ -168,8 +168,8 @@ internal static class Program
             AssertTrue(GetProp<bool>(snap, "Visible"), "HUD visible when buffs missing");
         });
 
-        // 5. 2.2s pending-cast grace advancing #1 -> #2 + auto-learning EffectDid
-        RunTest("Manual cast dispatches hotbar key, sets 2.2s PendingCast grace advancing #1->#2, and learns EffectDid", () =>
+        // 5. 2.2s pending-cast grace advancing #1 -> #2 + single-tap GCD protection + auto-learning EffectDid
+        RunTest("Manual cast respects GCD/animation delay, advances #1->#2 within 2.2s grace, and learns EffectDid", () =>
         {
             host.SentKeys.Clear();
             object cast1 = InvokeMethod(engine, "TryCastNext", null, (double?)100.0)!;
@@ -180,14 +180,22 @@ internal static class Program
             object snapAfter1 = InvokeMethod(engine, "PollOnce", (double?)100.2)!;
             AssertEqual("Displacement", GetPrimaryBuffName(snapAfter1), "Queue advanced #1 -> #2 during 2.2s grace");
 
-            object cast2 = InvokeMethod(engine, "TryCastNext", null, (double?)100.3)!;
-            AssertTrue(GetProp<bool>(cast2, "Dispatched"), "Cast #2 dispatched");
+            // At t=100.3 (inside 1.35s animation delay & 1.0s GCD floor), RespectGlobalCooldownOnSingleCast blocks single-tap!
+            object castBlocked = InvokeMethod(engine, "TryCastNext", null, (double?)100.3)!;
+            AssertTrue(!GetProp<bool>(castBlocked, "Dispatched"), "Cast #2 blocked during GCD/animation window");
+            AssertTrue(GetProp<string>(castBlocked, "Message").StartsWith("Waiting on ", StringComparison.Ordinal),
+                $"Expected 'Waiting on ...', got '{GetProp<string>(castBlocked, "Message")}'");
+            AssertEqual(1, host.SentKeys.Count, "Blocked single-tap must not send hotbar key");
+
+            // At t=101.5 (past 1.35s animation delay, still within 2.2s PendingCastGraceSeconds!), Cast #2 advances cleanly!
+            object cast2 = InvokeMethod(engine, "TryCastNext", null, (double?)101.5)!;
+            AssertTrue(GetProp<bool>(cast2, "Dispatched"), "Cast #2 dispatched after animation/GCD clears");
             AssertEqual("Displacement", GetProp<string>(cast2, "BuffName"), "Cast #2 buff name");
             AssertEqual(2, host.SentKeys.Count, "SendKey count after cast #2");
 
             // Simulate Death Ward landing within 3.0s -> auto-learns EffectDid 0x55AA1
             host.AddActiveEffect(effectId: 101, effectDid: 0x55AA1, name: "Death Ward", remainingSeconds: 600.0, durationSeconds: 600f);
-            InvokeMethod(engine, "PollOnce", (double?)101.0);
+            InvokeMethod(engine, "PollOnce", (double?)102.0);
 
             object settingsSnap = InvokeMethod(engine, "GetSettingsSnapshot")!;
             Array savedBuffs = GetProp<Array>(settingsSnap, "Buffs")!;
@@ -248,6 +256,16 @@ internal static class Program
             string hudPill = (string)InvokeMethod(plugin, "ExecuteCommand", "/bb hud pill", (double?)106.4)!;
             AssertTrue(hudPill.Contains("CompactPill", StringComparison.OrdinalIgnoreCase), "hud pill output");
             AssertEqual("CompactPill", GetProp<object>(InvokeMethod(engine, "GetSettingsSnapshot")!, "HudStyle").ToString(), "/bb hud pill sets HudStyle=CompactPill");
+            string hudRadial = (string)InvokeMethod(plugin, "ExecuteCommand", "/bb hud radial", (double?)106.4)!;
+            AssertTrue(hudRadial.Contains("RadialRing", StringComparison.OrdinalIgnoreCase), "hud radial output");
+            AssertEqual("RadialRing", GetProp<object>(InvokeMethod(engine, "GetSettingsSnapshot")!, "HudStyle").ToString(), "/bb hud radial sets HudStyle=RadialRing");
+            string hudAutoOff = (string)InvokeMethod(plugin, "ExecuteCommand", "/bb hud autohide off", (double?)106.4)!;
+            AssertTrue(hudAutoOff.Contains("OFF", StringComparison.OrdinalIgnoreCase), "hud autohide off output");
+            AssertTrue(!GetProp<bool>(InvokeMethod(engine, "GetSettingsSnapshot")!, "AutoHideWhenAllActive"), "/bb hud autohide off sets false");
+            string hudAutoOn = (string)InvokeMethod(plugin, "ExecuteCommand", "/bb hud autohide on", (double?)106.4)!;
+            AssertTrue(hudAutoOn.Contains("ON", StringComparison.OrdinalIgnoreCase), "hud autohide on output");
+            AssertTrue(GetProp<bool>(InvokeMethod(engine, "GetSettingsSnapshot")!, "AutoHideWhenAllActive"), "/bb hud autohide on sets true");
+            _ = (string)InvokeMethod(plugin, "ExecuteCommand", "/bb hud pill", (double?)106.4)!;
             ApplySettingsAction(engine, settingsType, s => { SetProp(s, "HudX", 0.25); SetProp(s, "HudY", 0.75); });
             string hudReset = (string)InvokeMethod(plugin, "ExecuteCommand", "/bb hud reset", (double?)106.4)!;
             AssertTrue(hudReset.Contains("reset", StringComparison.OrdinalIgnoreCase), "hud reset output");
@@ -308,6 +326,68 @@ internal static class Program
             }
         });
 
+        // 8b. RadialRing layout 0.000 px stability + calm ambient closest-to-refresh visibility
+        RunTest("RadialRing layout maintains 0.000 px stability across 11 countdown ticks and supports calm ambient closest-to-refresh", () =>
+        {
+            _ = InvokeMethod(plugin, "ExecuteCommand", "/bb hud radial", (double?)115.0);
+            _ = InvokeMethod(plugin, "ExecuteCommand", "/bb hud autohide off", (double?)115.0);
+
+            host.AddActiveEffect(101, 0x55AA1, "Death Ward", 300.0, 600f);
+            host.AddActiveEffect(102, 0x55AA2, "Displacement", 60.0, 90f);
+
+            double[] ticks = [45.0, 35.0, 28.5, 20.0, 15.0, 12.0, 9.6, 6.0, 3.2, 1.1, 0.1];
+            int? baselineW = null;
+            int? baselineH = null;
+            RectangleF? baselineRing = null;
+            RectangleF? baselinePrep = null;
+
+            for (int i = 0; i < ticks.Length; i++)
+            {
+                double rem = ticks[i];
+                host.AddActiveEffect(effectId: 103, effectDid: 0x55AA3, name: "Haste", remainingSeconds: rem, durationSeconds: 60f);
+                object snap = InvokeMethod(engine, "PollOnce", (double?)(115.1 + i * 0.1))!;
+                object settingsSnap = InvokeMethod(engine, "GetSettingsSnapshot")!;
+                InvokeMethod(overlay, "ApplySnapshot", snap, settingsSnap);
+
+                object frame = GetProp<object>(overlay, "CurrentFrame")!;
+                AssertEqual("RadialRing", GetProp<object>(frame, "Style").ToString(), "CurrentFrame.Style == RadialRing");
+                AssertTrue(GetProp<bool>(frame, "Visible"), $"RadialRing visible at {rem:0.0}s");
+                if (i == 0)
+                {
+                    AssertTrue(GetProp<bool>(frame, "IsAmbientHealthy"), "All healthy buffs mark IsAmbientHealthy=true");
+                    AssertEqual("Haste", GetProp<string>(frame, "PrimaryTitle"), "Closest-to-refresh selects Haste");
+                    AssertTrue(GetProp<double?>(frame, "ProgressFraction") is > 0.5 and <= 1.0, "ProgressFraction computed for active Haste");
+                }
+
+                object layout = GetProp<object>(overlay, "CurrentLayout")!;
+                int w = GetProp<int>(layout, "WidthPx");
+                int h = GetProp<int>(layout, "HeightPx");
+                RectangleF ringRect = GetProp<RectangleF>(layout, "RingRect");
+                RectangleF prepRect = GetProp<RectangleF>(layout, "PrepButtonRect");
+
+                AssertTrue(ringRect.Width >= 52f && ringRect.Width <= 64f, $"RadialRing diameter in [52,64], got {ringRect.Width}");
+                if (baselineW is null)
+                {
+                    baselineW = w;
+                    baselineH = h;
+                    baselineRing = ringRect;
+                    baselinePrep = prepRect;
+                }
+                else
+                {
+                    AssertEqual(baselineW.Value, w, $"RadialRing tick {i} WidthPx drift");
+                    AssertEqual(baselineH!.Value, h, $"RadialRing tick {i} HeightPx drift");
+                    AssertEqual(baselineRing!.Value.X, ringRect.X, $"RadialRing tick {i} RingRect.X drift");
+                    AssertEqual(baselineRing!.Value.Width, ringRect.Width, $"RadialRing tick {i} RingRect.Width drift");
+                    AssertEqual(baselinePrep!.Value.X, prepRect.X, $"RadialRing tick {i} PrepButtonRect.X drift");
+                }
+            }
+
+            // Restore CompactPill + AutoHideWhenAllActive=true for Section 9
+            _ = InvokeMethod(plugin, "ExecuteCommand", "/bb hud pill", (double?)118.0);
+            _ = InvokeMethod(plugin, "ExecuteCommand", "/bb hud autohide on", (double?)118.0);
+        });
+
         // 9. Suppression (InTown, Dead) and AutoHideWhenAllActive
         RunTest("SuppressInTown, SuppressWhileDead, and AutoHideWhenAllActive hide HUD cleanly", () =>
         {
@@ -336,9 +416,10 @@ internal static class Program
         // 10. Hotkey KeyDown/KeyUp filtering (reject Win and KeyUp, accept Ctrl+Shift+B)
         RunTest("KeyDown rejects Win/KeyUp events and accepts bound Ctrl+Shift+B once per press", () =>
         {
-            // Expire Haste so unified hotkey has a target to cast
+            // Expire Haste so unified hotkey has a target to cast (align engine clock with t=130.0)
+            SetProp(engine, "ClockOffsetSeconds", 130.0);
             host.RemoveActiveEffect(103);
-            InvokeMethod(engine, "PollOnce", (double?)130.0);
+            InvokeMethod(engine, "PollOnce", (double?)null);
 
             int before = host.SentKeys.Count;
             // Win=true must be rejected
@@ -349,7 +430,7 @@ internal static class Program
             host.FireKeyDown(0x42, ctrl: true, shift: true, alt: false, win: false, keyUp: true);
             AssertEqual(before, host.SentKeys.Count, "KeyUp=true rejected");
 
-            // Valid Ctrl+Shift+B press triggers exactly 1 cast
+            // Valid Ctrl+Shift+B press triggers Attempt #1 (with SingleButtonCastAll=true default, starts sequence & casts immediately)
             host.FireKeyDown(0x42, ctrl: true, shift: true, alt: false, win: false, keyUp: false);
             AssertEqual(before + 1, host.SentKeys.Count, "Valid Ctrl+Shift+B triggered 1 cast");
 
@@ -358,6 +439,8 @@ internal static class Program
             AssertEqual(before + 1, host.SentKeys.Count, "Held key repeat suppressed");
 
             host.FireKeyUp(0x42);
+            // Stop the active single-button sequence cleanly before subsequent tests
+            InvokeMethod(plugin, "ExecuteCommand", "/bb stop", (double?)null);
         });
 
         // 11. Bug #7: 0x1000B046 Guild Buff detection & PropertyType=19 server cooldown snapshot
@@ -367,9 +450,11 @@ internal static class Program
             host.WeenieGuildBuffDids.Add(shrineEffectDid);
             host.AddActiveEffect(effectId: 301, effectDid: unchecked((int)shrineEffectDid), name: "Strength Shrine +1", remainingSeconds: 3600.0, durationSeconds: 3600f);
 
-            // Hotbar Bar 1 Slot 3 (Haste) has ReferenceDid = 0x70000003u -> assign PropertyType=19 timer ref 0x10009991u
+            // Hotbar Bar 1 Slot 3 (Haste) has ReferenceDid = 0x70000003u -> assign PropertyType=19 timer ref 0x10009991u + Spell_MetamagicFlags 0xB1
             const uint hasteTimerPropId = 0x10009991u;
             host.WeenieCooldownTimer1[0x70000003u] = hasteTimerPropId;
+            host.WeenieSpellMetamagicFlags[0x70000003u] = 0xB1UL;
+            host.WeenieSpellMetamagicFlags[0x70000004u] = 0x10UL;
             host.ServerTimestamp = 2000.0;
             host.EntityDoubleProps[hasteTimerPropId] = 2025.0; // 25s server cooldown remaining!
 
@@ -448,6 +533,342 @@ internal static class Program
             AssertEqual(4, GetProp<Array>(InvokeMethod(engine, "GetSettingsSnapshot")!, "Buffs")!.Length, "Swapping back to Arannis restores 4 buffs");
         });
 
+        // 12b. v1.1.0: DDO GCD + CastStage awareness, 0.5s retry-until-DH-confirms, CastAllPreFightHotkey, /bb commands, and hard-stop on user action
+        RunTest("v1.1.0 DH 4 GCD/CastStage, 0.5s retry-until-DH-confirms, CastAllPreFightHotkey, /bb commands & user-action hard-stops", () =>
+        {
+            const uint spellGcdProp = 0x10001DCEu;
+            const uint spellCastStageProp = 0x10000B7Bu;
+            Type hotkeyBindingType = pluginAsm.GetType("VoK.BuffBot.HotkeyBinding", throwOnError: true)!;
+            object hkCastAll = Activator.CreateInstance(hotkeyBindingType, 0x41, true, true, false)!;     // Ctrl+Shift+A
+            object hkCastAllPrep = Activator.CreateInstance(hotkeyBindingType, 0x50, true, true, false)!; // Ctrl+Shift+P
+
+            ApplySettingsAction(engine, settingsType, s =>
+            {
+                SetProp(s, "CastAllHotkey", hkCastAll);
+                SetProp(s, "CastAllPreFightHotkey", hkCastAllPrep);
+                SetProp(s, "CastAnimationDelaySeconds", 1.0);
+                SetProp(s, "GlobalCooldownFloorSeconds", 0.8);
+                SetProp(s, "CastRetryIntervalSeconds", 0.5);
+                SetProp(s, "StopCastAllOnUserAction", true);
+            });
+
+            // Remove all active effects so Death Ward, Displacement, Haste are missing
+            host.RemoveActiveEffect(101);
+            host.RemoveActiveEffect(102);
+            host.RemoveActiveEffect(103);
+
+            // Sync deterministic ClockOffsetSeconds so PollOnce and all event handlers share identical monotonic time!
+            SetProp(engine, "ClockOffsetSeconds", 250.0);
+
+            // Server Spell GCD + Spell_CastStage=2 (Charge) must block single-tap and show IsActivelyCasting=true;
+            // OnProgressStart/OnProgressStop must preserve hydrated server GCD & Spell_CastStage!
+            host.ServerTimestamp = 3000.0;
+            host.EntityDoubleProps[spellGcdProp] = 3001.0;
+            host.EntityInt32Props[spellCastStageProp] = 2;
+            object castingSnap = InvokeMethod(engine, "PollOnce", (double?)null)!;
+            AssertTrue(GetProp<bool>(castingSnap, "IsActivelyCasting"), "Spell_CastStage=2 sets IsActivelyCasting=true");
+            AssertTrue(GetProp<double>(castingSnap, "GlobalCooldownRemainingSeconds") > 0.8, "0x10001DCE reports remaining server Spell GCD");
+            host.FireProgressStart("Using Scroll...");
+            host.FireProgressStop("Using Scroll...");
+            object afterProgStopSnap = InvokeMethod(engine, "PollOnce", (double?)null)!;
+            AssertTrue(GetProp<bool>(afterProgStopSnap, "IsActivelyCasting"), "OnProgressStop preserves hydrated Spell_CastStage=2");
+            AssertTrue(GetProp<double>(afterProgStopSnap, "GlobalCooldownRemainingSeconds") > 0.8, "OnProgressStop preserves hydrated 0x10001DCE server Spell GCD");
+
+            host.EntityDoubleProps.Clear();
+            host.EntityInt32Props[spellCastStageProp] = 0;
+            SetProp(engine, "ClockOffsetSeconds", 252.0);
+            InvokeMethod(engine, "PollOnce", (double?)null);
+
+            // Start CastAll via Ctrl+Shift+A (verifies initial hotkey does NOT self-cancel!)
+            host.SentKeys.Clear();
+            SetProp(engine, "ClockOffsetSeconds", 255.0);
+            host.FireKeyDown(0x41, ctrl: true, shift: true, alt: false, win: false, keyUp: false);
+            host.FireKeyUp(0x41);
+            AssertEqual(1, host.SentKeys.Count, "CastAllHotkey immediately fires Attempt #1 for Buff #1 (Death Ward)");
+            // Synthetic SendKey echo within 0.25s MUST NOT self-cancel!
+            host.FireKeyDown(0x31, ctrl: false, shift: false, alt: false, win: false, keyUp: false);
+            host.FireKeyUp(0x31);
+            AssertTrue(GetProp<object?>(InvokeMethod(engine, "GetLastSnapshot")!, "CastSequence") is not null,
+                "Synthetic SendKey echo must NOT self-cancel CastAll");
+
+            // Simulate ignored click on Attempt #1 & #2 -> at +0.5s retries Buff #1 again (still Bar 1 Slot 1, VK 0x31)!
+            SetProp(engine, "ClockOffsetSeconds", 255.55);
+            InvokeMethod(engine, "PollOnce", (double?)null);
+            AssertEqual(2, host.SentKeys.Count, "0.5s retry #2 fires for unconfirmed Buff #1");
+
+            // At +1.10s, retry #3 fires -> DH confirms via OnHotbarUsage(Bar 1 Slot 1) + duplicate echo within 0.50s MUST NOT self-cancel!
+            SetProp(engine, "ClockOffsetSeconds", 256.10);
+            InvokeMethod(engine, "PollOnce", (double?)null);
+            AssertEqual(3, host.SentKeys.Count, "0.5s retry #3 fires for Buff #1");
+            host.FireHotbarUsage(bar: 1u, slot: 1u, refDid: 0x70000001u);
+            SetProp(engine, "ClockOffsetSeconds", 256.15);
+            host.FireHotbarUsage(bar: 1u, slot: 1u, refDid: 0x70000001u);
+            host.AddActiveEffect(101, 0x55AA1, "Death Ward", 600.0, 600f);
+            AssertTrue(GetProp<object?>(InvokeMethod(engine, "GetLastSnapshot")!, "CastSequence") is not null,
+                "Expected OnHotbarUsage + duplicate echo within 0.50s confirms Buff #1 without self-cancelling sequence");
+
+            // At +1.50s (still within 1.0s post-confirm animation delay): must wait before Buff #2!
+            SetProp(engine, "ClockOffsetSeconds", 256.50);
+            InvokeMethod(engine, "PollOnce", (double?)null);
+            AssertEqual(3, host.SentKeys.Count, "Waits on post-confirm animation delay before Buff #2");
+
+            // At +2.20s (past 1.0s animation delay): advances to Buff #2 (Displacement)!
+            SetProp(engine, "ClockOffsetSeconds", 257.20);
+            InvokeMethod(engine, "PollOnce", (double?)null);
+            AssertEqual(4, host.SentKeys.Count, "Advances to Buff #2 once Buff #1 confirmed & animation clears");
+
+            // Hard-stop #1: RunningForward = true aborts immediately with 0 further casts!
+            host.RunningForward = true;
+            SetProp(engine, "ClockOffsetSeconds", 257.80);
+            object afterMoveSnap = InvokeMethod(engine, "PollOnce", (double?)null)!;
+            AssertTrue(GetProp<object?>(afterMoveSnap, "CastSequence") is null, "RunningForward=true hard-stops CastAll");
+            AssertEqual(4, host.SentKeys.Count, "0 casts dispatched after RunningForward hard-stop");
+            host.RunningForward = false;
+
+            // Hard-stop #2: Unsolicited OnHotbarUsage for another slot (Bar 2 Slot 9) aborts immediately!
+            SetProp(engine, "ClockOffsetSeconds", 260.0);
+            InvokeMethod(plugin, "ExecuteCommand", "/bb castall", (double?)null);
+            int countBeforeUnsolicited = host.SentKeys.Count;
+            host.FireHotbarUsage(bar: 2u, slot: 9u, refDid: 0x70009999u);
+            AssertTrue(GetProp<object?>(InvokeMethod(engine, "GetLastSnapshot")!, "CastSequence") is null,
+                "Unsolicited OnHotbarUsage hard-stops CastAll");
+            SetProp(engine, "ClockOffsetSeconds", 261.0);
+            InvokeMethod(engine, "PollOnce", (double?)null);
+            AssertEqual(countBeforeUnsolicited, host.SentKeys.Count, "0 casts after unsolicited OnHotbarUsage");
+
+            // Hard-stop #3: OnUserInput outside 0.25s guard window aborts immediately!
+            SetProp(engine, "ClockOffsetSeconds", 265.0);
+            InvokeMethod(plugin, "ExecuteCommand", "/bb castall", (double?)null);
+            int countBeforeInput = host.SentKeys.Count;
+            SetProp(engine, "ClockOffsetSeconds", 265.35); // > 0.25s start guard & > 0.20s dispatch guard
+            host.FireUserInput(100u, 1UL);
+            AssertTrue(GetProp<object?>(InvokeMethod(engine, "GetLastSnapshot")!, "CastSequence") is null,
+                "OnUserInput outside guard window hard-stops CastAll");
+            SetProp(engine, "ClockOffsetSeconds", 266.0);
+            InvokeMethod(engine, "PollOnce", (double?)null);
+            AssertEqual(countBeforeInput, host.SentKeys.Count, "0 casts after OnUserInput hard-stop");
+
+            // Hard-stop #4: KeyDown(Escape) aborts immediately!
+            SetProp(engine, "ClockOffsetSeconds", 270.0);
+            host.FireKeyDown(0x50, ctrl: true, shift: true, alt: false, win: false, keyUp: false); // CastAllPreFightHotkey
+            host.FireKeyUp(0x50);
+            object prepSnap = InvokeMethod(engine, "GetLastSnapshot")!;
+            AssertTrue(GetProp<bool>(prepSnap, "PreFightArmed"), "CastAllPreFightHotkey auto-arms PreFight window");
+            int countBeforeEsc = host.SentKeys.Count;
+            host.FireKeyDown(0x1B, ctrl: false, shift: false, alt: false, win: false, keyUp: false);
+            host.FireKeyUp(0x1B);
+            AssertTrue(GetProp<object?>(InvokeMethod(engine, "GetLastSnapshot")!, "CastSequence") is null,
+                "KeyDown(Escape) hard-stops CastAll");
+            SetProp(engine, "ClockOffsetSeconds", 271.0);
+            InvokeMethod(engine, "PollOnce", (double?)null);
+            AssertEqual(countBeforeEsc, host.SentKeys.Count, "0 casts after Escape hard-stop");
+
+            // Audit #224 regression: StartOrToggleCastAll when all buffs active returns "All buffs active." (not "All all buffs active." or "Cast All started.")
+            host.AddActiveEffect(101, 0x55AA1, "Death Ward", 600.0, 600f);
+            host.AddActiveEffect(102, 0x55AA2, "Displacement", 600.0, 600f);
+            host.AddActiveEffect(103, 0x55AA3, "Haste", 600.0, 600f);
+            host.AddActiveEffect(104, 0x55AA4, "Tenser's Transformation", 600.0, 600f);
+            SetProp(engine, "ClockOffsetSeconds", 275.0);
+            string allActiveOut = (string)InvokeMethod(plugin, "ExecuteCommand", "/bb castall", (double?)null)!;
+            AssertEqual("All buffs active.", allActiveOut, "All-active /bb castall must return 'All buffs active.' without overwrite");
+            host.RemoveActiveEffect(104);
+
+            // /bb retry, /bb delay, and /bb gcd update settings cleanly
+            string retryOut = (string)InvokeMethod(plugin, "ExecuteCommand", "/bb retry 0.40", (double?)null)!;
+            AssertTrue(retryOut.Contains("0.40", StringComparison.Ordinal), $"/bb retry output: '{retryOut}'");
+            string delayOut = (string)InvokeMethod(plugin, "ExecuteCommand", "/bb delay 0.65", (double?)null)!;
+            AssertTrue(delayOut.Contains("0.65", StringComparison.Ordinal), $"/bb delay output: '{delayOut}'");
+            string gcdOut = (string)InvokeMethod(plugin, "ExecuteCommand", "/bb gcd 0.75", (double?)null)!;
+            AssertTrue(gcdOut.Contains("0.75", StringComparison.Ordinal), $"/bb gcd output: '{gcdOut}'");
+            object afterTune = InvokeMethod(engine, "GetSettingsSnapshot")!;
+            AssertTrue(Math.Abs(GetProp<double>(afterTune, "CastRetryIntervalSeconds") - 0.40) < 1e-6, "/bb retry persisted 0.40");
+            AssertTrue(Math.Abs(GetProp<double>(afterTune, "CastAnimationDelaySeconds") - 0.65) < 1e-6, "/bb delay persisted 0.65");
+            AssertTrue(Math.Abs(GetProp<double>(afterTune, "GlobalCooldownFloorSeconds") - 0.75) < 1e-6, "/bb gcd persisted 0.75");
+            SetProp(engine, "ClockOffsetSeconds", 0.0);
+        });
+
+        // 12c. v1.1.0: DH 4 Per-Buff Extend gating (0x1000203D & 0x1000204C), /bb extend & live IHotbarSlot.MetamagicsOn status
+        RunTest("v1.1.0 DH 4 Per-Buff Extend gating (0x1000203D / 0x1000204C), /bb extend & live hotbar MetamagicsOn status", () =>
+        {
+            const uint featExtendProp = 0x1000203Du;
+            host.HotbarMetamagics[3u] = (0x0001, 0x0000); // Live DDO hotbar slot 3 has Extend ON
+
+            // 1. Non-Extend character (0x1000203D == 0): CharacterHasExtend == false, /bb extend rejected
+            host.EntityInt32Props[featExtendProp] = 0;
+            object snapNoFeat = InvokeMethod(engine, "PollOnce", (double?)280.0)!;
+            AssertTrue(!GetProp<bool>(engine, "CharacterHasExtend"), "0x1000203D == 0 must set CharacterHasExtend == false");
+            AssertTrue(!GetProp<bool>(snapNoFeat, "CharacterHasExtend"), "Snapshot CharacterHasExtend == false");
+
+            string refuseNoFeat = (string)InvokeMethod(plugin, "ExecuteCommand", "/bb extend haste on", (double?)280.1)!;
+            AssertTrue(refuseNoFeat.Contains("Extend Spell feat", StringComparison.OrdinalIgnoreCase),
+                $"Expected missing Extend feat refusal, got '{refuseNoFeat}'");
+
+            // 2. Extend character (0x1000203D == 1): CharacterHasExtend == true, accepts Haste, rejects non-extendable Tenser's
+            host.EntityInt32Props[featExtendProp] = 1;
+            object snapWithFeat = InvokeMethod(engine, "PollOnce", (double?)281.0)!;
+            AssertTrue(GetProp<bool>(engine, "CharacterHasExtend"), "0x1000203D == 1 must set CharacterHasExtend == true");
+            AssertTrue(GetProp<bool>(snapWithFeat, "CharacterHasExtend"), "Snapshot CharacterHasExtend == true");
+
+            string acceptHaste = (string)InvokeMethod(plugin, "ExecuteCommand", "/bb extend haste on", (double?)281.1)!;
+            AssertTrue(acceptHaste.Contains("Always On", StringComparison.OrdinalIgnoreCase),
+                $"Expected Always On confirmation for Haste, got '{acceptHaste}'");
+
+            object afterAcceptSettings = InvokeMethod(engine, "GetSettingsSnapshot")!;
+            object hasteDef = GetProp<Array>(afterAcceptSettings, "Buffs")!.Cast<object>()
+                .Single(b => GetProp<string>(b, "Id") == "haste");
+            AssertEqual("AlwaysOn", GetProp<object>(hasteDef, "ExtendMode").ToString(), "Haste ExtendMode persisted as AlwaysOn");
+
+            // Non-extendable ability (0x1000204C = 0x10 without bit 0x1) must be rejected
+            string refuseUnsupported = (string)InvokeMethod(plugin, "ExecuteCommand", "/bb extend tensers on", (double?)281.2)!;
+            AssertTrue(refuseUnsupported.Contains("does not accept Extend Spell", StringComparison.OrdinalIgnoreCase),
+                $"Expected unsupported Extend refusal, got '{refuseUnsupported}'");
+
+            // Live read-only hotbar MetamagicsOn inspection (Bar 1 Slot 3 has 0x0001)
+            object liveState = InvokeMethod(engine, "GetHotbarSlotExtendState", 1, 3)!;
+            AssertTrue((bool)liveState.GetType().GetField("Item1")!.GetValue(liveState)!, "GetHotbarSlotExtendState found Bar 1 Slot 3");
+            AssertEqual("AlwaysOn", liveState.GetType().GetField("Item2")!.GetValue(liveState)!.ToString(),
+                "Live IHotbarSlot.MetamagicsOn = 0x0001 reported as AlwaysOn");
+
+            // Swapping to non-Extend character resets CharacterHasExtend == false
+            host.CharacterId = 0x3003UL;
+            host.CharacterName = "FighterAlt";
+            host.EntityInt32Props[featExtendProp] = 0;
+            object swapSnap = InvokeMethod(engine, "PollOnce", (double?)282.0)!;
+            AssertTrue(!GetProp<bool>(engine, "CharacterHasExtend"), "Swapping to non-Extend char resets CharacterHasExtend == false");
+            AssertTrue(!GetProp<bool>(swapSnap, "CharacterHasExtend"), "Swap snapshot CharacterHasExtend == false");
+
+            // Restore Arannis & clean up
+            host.CharacterId = 0x1001UL;
+            host.CharacterName = "Arannis";
+            host.EntityInt32Props.Remove(featExtendProp);
+            host.HotbarMetamagics.Clear();
+            host.WeenieSpellMetamagicFlags.Clear();
+            InvokeMethod(engine, "PollOnce", (double?)283.0);
+        });
+
+        // 12d. #228 regression: DH 4 OnKeyDownAsync must NOT pass stale monotonicNowOverride to StartOrToggleCastAll / CancelCastAll / TryCastNext / SnoozePrimary
+        RunTest("#228 regression: DH 4 OnKeyDownAsync samples fresh GetMonotonicNow() after PollOnceCore and SendKey", () =>
+        {
+            host.RemoveActiveEffect(101);
+            host.RemoveActiveEffect(102);
+            host.RemoveActiveEffect(103);
+            host.SentKeys.Clear();
+
+            // Simulate 0.30s real latency inside SendKey (advancing ClockOffsetSeconds while SendKey runs).
+            // If OnKeyDownAsync erroneously forwarded its entry `now` (300.0) into StartOrToggleCastAll(null, now),
+            // _lastSyntheticSendKeyUntil would be stamped at 300.25 instead of 300.55, causing a synthetic echo at 300.40 to self-cancel CastAll!
+            SetProp(engine, "ClockOffsetSeconds", 300.0);
+            InvokeMethod(engine, "PollOnce", (double?)null);
+
+            host.OnSendKeyCallback = () =>
+            {
+                double cur = GetProp<double>(engine, "ClockOffsetSeconds");
+                SetProp(engine, "ClockOffsetSeconds", cur + 0.30);
+            };
+            try
+            {
+                host.FireKeyDown(0x41, ctrl: true, shift: true, alt: false, win: false, keyUp: false); // CastAllHotkey (Ctrl+Shift+A)
+                host.FireKeyUp(0x41);
+            }
+            finally
+            {
+                host.OnSendKeyCallback = null;
+            }
+
+            AssertEqual(1, host.SentKeys.Count, "CastAllHotkey fired Attempt #1");
+            // Advance +0.10s after SendKey (total +0.40s after KeyDown entry -> > 0.25s stale window, <= 0.25s fresh post-SendKey window!)
+            SetProp(engine, "ClockOffsetSeconds", 300.40);
+            host.FireKeyDown(0x31, ctrl: false, shift: false, alt: false, win: false, keyUp: false); // Synthetic SendKey echo for Slot 1
+            host.FireKeyUp(0x31);
+
+            AssertTrue(GetProp<object?>(InvokeMethod(engine, "GetLastSnapshot")!, "CastSequence") is not null,
+                "Synthetic SendKey echo at t_entry+0.40s (t_postSend+0.10s) must NOT self-cancel CastAll — proves OnKeyDownAsync passed null override");
+
+            InvokeMethod(plugin, "ExecuteCommand", "/bb stop", (double?)null);
+            SetProp(engine, "ClockOffsetSeconds", 0.0);
+        });
+
+        // 12e. v1.1.0: Single-Button Sequential Cast-All default UX (Ctrl+Shift+B & Micro-HUD click) + /bb single off fallback
+        RunTest("v1.1.0 DH 4 SingleButtonCastAll default: Ctrl+Shift+B & Micro-HUD click cast Buff #1 -> #2 sequentially, toggle off, and /bb single off casts 1 per tap", () =>
+        {
+            // Verify default SingleButtonCastAll == true
+            object defS = InvokeMethod(engine, "GetSettingsSnapshot")!;
+            AssertTrue(GetProp<bool>(defS, "SingleButtonCastAll"), "SingleButtonCastAll must default to true");
+
+            // Configure fast pacing so sequential test is deterministic
+            InvokeMethod(plugin, "ExecuteCommand", "/bb delay 0.50", (double?)null);
+            InvokeMethod(plugin, "ExecuteCommand", "/bb gcd 0.40", (double?)null);
+            InvokeMethod(plugin, "ExecuteCommand", "/bb retry 0.50", (double?)null);
+
+            host.RemoveActiveEffect(101);
+            host.RemoveActiveEffect(102);
+            host.AddActiveEffect(103, 0x55AA3, "Haste", 45.0, 60f);
+            host.SentKeys.Clear();
+
+            SetProp(engine, "ClockOffsetSeconds", 350.0);
+            InvokeMethod(engine, "PollOnce", (double?)null);
+
+            // 1. Single press of Ctrl+Shift+B starts Cast All and fires Buff #1 (Death Ward)
+            host.FireKeyDown(0x42, ctrl: true, shift: true, alt: false, win: false, keyUp: false);
+            host.FireKeyUp(0x42);
+            AssertEqual(1, host.SentKeys.Count, "Single Ctrl+Shift+B fires Buff #1");
+            AssertTrue(GetProp<object?>(InvokeMethod(engine, "GetLastSnapshot")!, "CastSequence") is not null,
+                "Single Ctrl+Shift+B activates CastSequence when SingleButtonCastAll=true");
+
+            // Confirm Buff #1 via OnHotbarUsage -> advance past 0.50s animation -> Buff #2 fires automatically!
+            host.FireHotbarUsage(0, 0, 0x70000001u);
+            SetProp(engine, "ClockOffsetSeconds", 350.65);
+            InvokeMethod(engine, "PollOnce", (double?)null);
+            AssertEqual(2, host.SentKeys.Count, "Buff #2 (Displacement) fires automatically from single Ctrl+Shift+B press");
+
+            // Second press of Ctrl+Shift+B toggles sequence OFF cleanly!
+            SetProp(engine, "ClockOffsetSeconds", 351.0);
+            host.FireKeyDown(0x42, ctrl: true, shift: true, alt: false, win: false, keyUp: false);
+            host.FireKeyUp(0x42);
+            AssertTrue(GetProp<object?>(InvokeMethod(engine, "GetLastSnapshot")!, "CastSequence") is null,
+                "Second Ctrl+Shift+B toggles active CastSequence OFF cleanly");
+
+            // 2. Micro-HUD pill click (onCastPrimary) starts Cast All when SingleButtonCastAll == true
+            SetProp(engine, "ClockOffsetSeconds", 355.0);
+            InvokeMethod(engine, "PollOnce", (double?)null);
+            host.SentKeys.Clear();
+            FieldInfo castPrimaryField = overlay.GetType().GetField("_onCastPrimary", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var castPrimaryAction = (Action)castPrimaryField.GetValue(overlay)!;
+            castPrimaryAction();
+            AssertEqual(1, host.SentKeys.Count, "Micro-HUD click fires Buff #1");
+            AssertTrue(GetProp<object?>(InvokeMethod(engine, "GetLastSnapshot")!, "CastSequence") is not null,
+                "Micro-HUD click starts CastSequence when SingleButtonCastAll=true");
+            castPrimaryAction(); // Second click toggles off!
+            AssertTrue(GetProp<object?>(InvokeMethod(engine, "GetLastSnapshot")!, "CastSequence") is null,
+                "Second Micro-HUD click toggles CastSequence OFF");
+
+            // 3. /bb single off -> SingleButtonCastAll == false -> Ctrl+Shift+B casts 1 single buff per tap (no CastSequence)
+            string singleOffOut = (string)InvokeMethod(plugin, "ExecuteCommand", "/bb single off", (double?)null)!;
+            AssertTrue(singleOffOut.Contains("OFF", StringComparison.OrdinalIgnoreCase), $"/bb single off output: '{singleOffOut}'");
+            AssertTrue(!GetProp<bool>(InvokeMethod(engine, "GetSettingsSnapshot")!, "SingleButtonCastAll"), "/bb single off persisted false");
+
+            SetProp(engine, "ClockOffsetSeconds", 360.0);
+            InvokeMethod(engine, "PollOnce", (double?)null);
+            host.SentKeys.Clear();
+
+            host.FireKeyDown(0x42, ctrl: true, shift: true, alt: false, win: false, keyUp: false);
+            host.FireKeyUp(0x42);
+            AssertEqual(1, host.SentKeys.Count, "With SingleButtonCastAll=false, Ctrl+Shift+B casts 1 buff");
+            AssertTrue(GetProp<object?>(InvokeMethod(engine, "GetLastSnapshot")!, "CastSequence") is null,
+                "With SingleButtonCastAll=false, Ctrl+Shift+B must NOT start CastSequence");
+
+            // Advancing time + PollOnce must NOT auto-cast Buff #2
+            SetProp(engine, "ClockOffsetSeconds", 362.0);
+            InvokeMethod(engine, "PollOnce", (double?)null);
+            AssertEqual(1, host.SentKeys.Count, "With SingleButtonCastAll=false, no auto-cast of Buff #2 on subsequent poll");
+
+            // Restore /bb single on
+            string singleOnOut = (string)InvokeMethod(plugin, "ExecuteCommand", "/bb single on", (double?)null)!;
+            AssertTrue(singleOnOut.Contains("ON", StringComparison.OrdinalIgnoreCase), $"/bb single on output: '{singleOnOut}'");
+            AssertTrue(GetProp<bool>(InvokeMethod(engine, "GetSettingsSnapshot")!, "SingleButtonCastAll"), "/bb single on restored true");
+            SetProp(engine, "ClockOffsetSeconds", 0.0);
+        });
+
         // 13. Clean Terminate & settings persistence
         RunTest("Terminate disposes engine, overlay, and flushes settings cleanly (idempotent)", () =>
         {
@@ -513,6 +934,8 @@ internal static class Program
 
     private static object CreateBuffDef(Type buffDefType, string id, string name, object category, int hotbar, int slot)
     {
+        Type extendType = buffDefType.Assembly.GetType("VoK.BuffBot.BuffExtendMode", throwOnError: true)!;
+        object stdExtend = Enum.Parse(extendType, "Standard");
         return Activator.CreateInstance(
             buffDefType,
             id,
@@ -524,7 +947,9 @@ internal static class Program
             null,
             0.0,
             0.0,
-            true)!;
+            true,
+            0.0,
+            stdExtend)!;
     }
 
     private static void ApplySettingsAction(object engine, Type settingsType, Action<object> mutator)
@@ -628,10 +1053,15 @@ internal static class Program
         private readonly Dictionary<int, object> _activeEffects = new();
         private readonly List<Func<object?, Task>> _keyDownHandlers = new();
         private readonly List<Func<object?, Task>> _keyUpHandlers = new();
+        private readonly List<Func<object?, Task>> _hotbarUsageHandlers = new();
+        private readonly List<Func<object?, Task>> _progressStartHandlers = new();
+        private readonly List<Func<object?, Task>> _progressStopHandlers = new();
+        private readonly List<Delegate> _userInputHandlers = new();
 
         public object GameDataProvider { get; }
         public List<object> SentKeys { get; } = new();
         public bool InTownFlag { get; set; }
+        public bool RunningForward { get; set; }
         public int CurrentHp { get; set; } = 500;
         public int CurrentSp { get; set; } = 1200;
         public ulong? CharacterId { get; set; } = 0x1001UL;
@@ -640,7 +1070,11 @@ internal static class Program
         public double ServerTimestamp { get; set; } = 1000.0;
         public HashSet<uint> WeenieGuildBuffDids { get; } = new();
         public Dictionary<uint, uint> WeenieCooldownTimer1 { get; } = new();
+        public Dictionary<uint, ulong> WeenieSpellMetamagicFlags { get; } = new();
+        public Dictionary<uint, (ushort On, ushort Off)> HotbarMetamagics { get; } = new();
         public Dictionary<uint, double> EntityDoubleProps { get; } = new();
+        public Dictionary<uint, int> EntityInt32Props { get; } = new();
+        public Action? OnSendKeyCallback { get; set; }
 
         public MockDh4Host(Assembly sdkAsm)
         {
@@ -665,6 +1099,7 @@ internal static class Program
                     "GetServerName" => ServerName,
                     "GetCurrentCharacterName" => CharacterName,
                     "InTown" => (bool?)InTownFlag,
+                    "get_RunningForward" => RunningForward,
                     "GetCurrentCharacter" => currentChar,
                     "GetActiveEffects" => BuildTypedEffectDictionary(),
                     "GetHotbarMap" => hotbarSlots,
@@ -713,27 +1148,62 @@ internal static class Program
 
         public void FireKeyDown(int vk, bool ctrl, bool shift, bool alt, bool win, bool keyUp)
         {
-            MethodInfo fromKeys = _hotKeyArgsType.GetMethod(
-                "FromKeys",
-                [typeof(int), typeof(bool), typeof(bool), typeof(bool), typeof(bool), typeof(bool), typeof(bool)])!;
-            object args = fromKeys.Invoke(null, [vk, ctrl, shift, alt, win, keyUp, !keyUp])!;
+            object args = CreateHotKeyEventArgs(vk, ctrl, shift, alt, win, keyUp, !keyUp);
             foreach (var h in _keyDownHandlers)
                 h(args).GetAwaiter().GetResult();
         }
 
         public void FireKeyUp(int vk)
         {
-            MethodInfo fromKeys = _hotKeyArgsType.GetMethod(
-                "FromKeys",
-                [typeof(int), typeof(bool), typeof(bool), typeof(bool), typeof(bool), typeof(bool), typeof(bool)])!;
-            object args = fromKeys.Invoke(null, [vk, false, false, false, false, true, false])!;
+            object args = CreateHotKeyEventArgs(vk, false, false, false, false, true, false);
             foreach (var h in _keyUpHandlers)
                 h(args).GetAwaiter().GetResult();
+        }
+
+        public void FireHotbarUsage(uint bar, uint slot, uint refDid)
+        {
+            Type slotType = _sdkAsm.GetType("VoK.Sdk.Ddo.IHotbarSlot", throwOnError: true)!;
+            object proxy = CreateProxy(slotType, (m, _) => m.Name switch
+            {
+                "get_Bar" => bar,
+                "get_Slot" => slot,
+                "get_ReferenceDid" => refDid,
+                _ => GetDefaultValue(m.ReturnType)
+            });
+            foreach (var h in _hotbarUsageHandlers)
+                h(proxy).GetAwaiter().GetResult();
+        }
+
+        public void FireUserInput(uint inputAction, ulong timestamp)
+        {
+            foreach (var d in _userInputHandlers)
+                ((Task)d.DynamicInvoke(inputAction, timestamp)!).GetAwaiter().GetResult();
+        }
+
+        public void FireProgressStart(string text)
+        {
+            foreach (var h in _progressStartHandlers)
+                h(text).GetAwaiter().GetResult();
+        }
+
+        public void FireProgressStop(string text)
+        {
+            foreach (var h in _progressStopHandlers)
+                h(text).GetAwaiter().GetResult();
+        }
+
+        private object CreateHotKeyEventArgs(int vk, bool ctrl, bool shift, bool alt, bool win, bool keyUp, bool keyDown)
+        {
+            ConstructorInfo ctor = _hotKeyArgsType
+                .GetConstructors(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                .Single(c => c.GetParameters().Length == 8);
+            return ctor.Invoke([vk, 0u, ctrl, shift, alt, win, keyUp, keyDown]);
         }
 
         private object? RecordSentKey(object hk)
         {
             SentKeys.Add(hk);
+            OnSendKeyCallback?.Invoke();
             return null;
         }
 
@@ -761,7 +1231,10 @@ internal static class Program
                 {
                     "get_Bar" => 1u,
                     "get_Slot" => slotNum,
+                    "get_ShortcutType" => 2u,
                     "get_ReferenceDid" => 0x70000000u + slotNum,
+                    "get_MetamagicsOn" => HotbarMetamagics.TryGetValue(slotNum, out var mm) ? mm.On : (ushort)0,
+                    "get_MetamagicsOff" => HotbarMetamagics.TryGetValue(slotNum, out var mm2) ? mm2.Off : (ushort)0,
                     "GetInputAction" => (uint?)actionVal,
                     _ => GetDefaultValue(m.ReturnType)
                 });
@@ -784,8 +1257,7 @@ internal static class Program
                     "SHORTCUT_BAR_4_KEY" => 0x34,
                     _ => 0x31
                 };
-                MethodInfo fromKeys = _hotKeyArgsType.GetMethod("FromKeys", [typeof(int), typeof(bool), typeof(bool), typeof(bool)])!;
-                return fromKeys.Invoke(null, [vk, false, false, false]);
+                return CreateHotKeyEventArgs(vk, false, false, false, false, false, true);
             }
             return GetDefaultValue(method.ReturnType);
         }
@@ -796,11 +1268,29 @@ internal static class Program
                 return CreateEventRegistrar(method.ReturnType, _keyDownHandlers);
             if (method.Name == "get_KeyUp")
                 return CreateEventRegistrar(method.ReturnType, _keyUpHandlers);
+            if (method.Name == "get_OnHotbarUsage")
+                return CreateEventRegistrar(method.ReturnType, _hotbarUsageHandlers);
+            if (method.Name == "get_OnProgressStart")
+                return CreateEventRegistrar(method.ReturnType, _progressStartHandlers);
+            if (method.Name == "get_OnProgressStop")
+                return CreateEventRegistrar(method.ReturnType, _progressStopHandlers);
+            if (method.Name == "get_OnUserInput")
+                return CreateDelegateRegistrar(method.ReturnType, _userInputHandlers);
 
             if (method.Name.StartsWith("get_", StringComparison.Ordinal) && method.ReturnType.IsInterface)
                 return CreateEventRegistrar(method.ReturnType, null);
 
             return GetDefaultValue(method.ReturnType);
+        }
+
+        private object CreateDelegateRegistrar(Type registrarInterface, List<Delegate> sink)
+        {
+            return CreateProxy(registrarInterface, (m, a) =>
+            {
+                if (m.Name == "AddHandler" && a.Length == 1 && a[0] is Delegate del)
+                    sink.Add(del);
+                return null;
+            });
         }
 
         private object CreateEventRegistrar(Type registrarInterface, List<Func<object?, Task>>? sink)
@@ -819,7 +1309,8 @@ internal static class Program
         {
             bool isGuild = WeenieGuildBuffDids.Contains(did);
             bool hasTimer = WeenieCooldownTimer1.TryGetValue(did, out uint timerId);
-            if (!isGuild && !hasTimer)
+            bool hasMetaFlags = WeenieSpellMetamagicFlags.TryGetValue(did, out ulong metaFlags);
+            if (!isGuild && !hasTimer && !hasMetaFlags)
                 return null;
 
             return CreateProxy(
@@ -833,12 +1324,23 @@ internal static class Program
                     {
                         // PropertyType=19 cooldown timer reference: ONLY via GetPropertyIdProperty (not GetUInt32PropertyValue!)
                         "GetPropertyIdProperty" when hasTimer && pid == 0x10001DCAu => CreateUInt32Prop(pid, timerId),
+                        "GetBitFieldProperty" when hasMetaFlags && pid == 0x1000204Cu => CreateBitFieldProp(pid, metaFlags),
+                        "GetProperty" when hasMetaFlags && pid == 0x1000204Cu => CreateBitFieldProp(pid, metaFlags),
                         "GetBytePropertyValue" when isGuild && pid == 0x1000B046u => (byte?)1,
                         "GetInt32PropertyValue" when isGuild && pid == 0x1000B046u => (int?)1,
                         _ => GetDefaultValue(m.ReturnType)
                     };
                 });
         }
+
+        private object CreateBitFieldProp(uint propId, ulong rawMask) =>
+            CreateProxy(_sdkAsm.GetType("VoK.Sdk.Properties.IBitFieldProperty", throwOnError: true)!, (m, _) => m.Name switch
+            {
+                "get_PropertyId" => propId,
+                "get_RawValue" => (ulong?)rawMask,
+                "get_Value" => (object)rawMask,
+                _ => GetDefaultValue(m.ReturnType)
+            });
 
         private object CreateUInt32Prop(uint propId, uint value) =>
             CreateProxy(_sdkAsm.GetType("VoK.Sdk.Properties.IUInt32Property", throwOnError: true)!, (m, _) => m.Name switch
@@ -859,6 +1361,16 @@ internal static class Program
                 _ => GetDefaultValue(m.ReturnType)
             });
 
+        private object CreateInt32Prop(uint propId, int value) =>
+            CreateProxy(_sdkAsm.GetType("VoK.Sdk.Properties.IInt32Property", throwOnError: true)!, (m, _) => m.Name switch
+            {
+                "get_PropertyId" => propId,
+                "get_Int32Value" => (int?)value,
+                "get_RawUInt32" => unchecked((uint)value),
+                "get_Value" => (object)value,
+                _ => GetDefaultValue(m.ReturnType)
+            });
+
         private object? HandleEntity(MethodInfo method, object?[] args)
         {
             return method.Name switch
@@ -870,6 +1382,8 @@ internal static class Program
                     Enum.Parse(_lifeStateType, CurrentHp <= 0 ? "Dead" : "Alive")),
                 "GetProperty" when args.Length == 1 && args[0] is uint pid && EntityDoubleProps.TryGetValue(pid, out double dv) =>
                     CreateDoubleProp(pid, dv),
+                "GetProperty" when args.Length == 1 && args[0] is uint pid && EntityInt32Props.TryGetValue(pid, out int iv) =>
+                    CreateInt32Prop(pid, iv),
                 _ => GetDefaultValue(method.ReturnType)
             };
         }

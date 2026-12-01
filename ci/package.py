@@ -1,8 +1,17 @@
-"""Validate DH 4 + DH 5 plugin archives, build the source archive, and write SHA256SUMS.txt."""
+"""Validate DH 4 + DH 5 plugin archives, build the source archive, sign update metadata, and write SHA256SUMS.txt."""
+import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
+import re
+import tempfile
 import zipfile
+
+try:
+    import sign_dh5
+except ImportError:
+    from ci import sign_dh5
 
 PLUGIN_NAME = 'Buff Bot'
 PRODUCT_INFO_URL = 'https://github.com/Hagaygur/Buff-Bot'
@@ -84,6 +93,16 @@ def validate_dh5_archive(plugin_path, version):
             raise AssertionError('DH 5 plugin.metadata UpdateSource mismatch')
 
 
+def compute_feed_sequence(version):
+    match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)', str(version).strip())
+    if not match:
+        raise ValueError(f'Invalid semantic version for feed Sequence: {version!r}')
+    major, minor, patch = (int(part) for part in match.groups())
+    if minor >= 1000 or patch >= 1000:
+        raise ValueError(f'Minor/patch version components must be < 1000 for monotonic Sequence: {version!r}')
+    return major * 1_000_000 + minor * 1_000 + patch
+
+
 def write_update_metadata(dh5_plugin, version, output_path=Path('dist/plugin.metadata')):
     dh5_plugin = Path(dh5_plugin)
     output_path = Path(output_path)
@@ -93,7 +112,7 @@ def write_update_metadata(dh5_plugin, version, output_path=Path('dist/plugin.met
         'ProductInfoUrl': PRODUCT_INFO_URL,
         'UpdateSource': UPDATE_SOURCE_URL,
         'CurrentVersion': f'{version}.0',
-        'Sequence': 0,
+        'Sequence': compute_feed_sequence(version),
         'MinimumVersion': None,
         'AllowedVersions': [
             {
@@ -108,13 +127,67 @@ def write_update_metadata(dh5_plugin, version, output_path=Path('dist/plugin.met
     return output_path
 
 
+def sign_update_metadata(metadata_path, key_file=None, require_signed=False):
+    metadata_path = Path(metadata_path)
+    if not metadata_path.is_file():
+        raise FileNotFoundError(f'Update metadata file not found: {metadata_path}')
+
+    sig_path = metadata_path.with_name(metadata_path.name + '.sig')
+    key_bytes = sign_dh5._load_key_bytes(key_file)
+    if key_bytes is None:
+        if require_signed:
+            raise RuntimeError(
+                'DH 5 signing key is required to sign plugin.metadata '
+                '(set --key-file, DH_AUTHOR_KEY_FILE, or DH_AUTHOR_KEY_B64).'
+            )
+        if sig_path.exists():
+            sig_path.unlink()
+        return None
+
+    env = sign_dh5._tool_env()
+    openssl = sign_dh5._find_openssl()
+    with tempfile.TemporaryDirectory(prefix='buffbot-meta-sign-') as tmp:
+        tmp_dir = Path(tmp)
+        key_path = tmp_dir / 'author.key'
+        key_path.write_bytes(key_bytes)
+        if os.name != 'nt':
+            os.chmod(key_path, 0o600)
+
+        pub_pem = sign_dh5._run_quiet([openssl, 'pkey', '-in', str(key_path), '-pubout'], env)
+        pub_pem_path = tmp_dir / 'author.pem'
+        pub_pem_path.write_bytes(pub_pem)
+
+        sign_dh5._run_quiet(
+            [openssl, 'dgst', '-sha256', '-sign', str(key_path),
+             '-out', str(sig_path), str(metadata_path)],
+            env,
+        )
+        sign_dh5._run_quiet(
+            [openssl, 'dgst', '-sha256', '-verify', str(pub_pem_path),
+             '-signature', str(sig_path), str(metadata_path)],
+            env,
+        )
+
+    return sig_path
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--key-file', default=None)
+    parser.add_argument('--require-signed', action='store_true')
+    args = parser.parse_args()
+
     version = json.loads(Path('dist/version.json').read_text(encoding='utf-8'))['version']
     dh4_plugin = Path(f'dist/BuffBot-{version}-dh4-plugin.zip')
     dh5_plugin = Path(f'dist/BuffBot-{version}-dh5-plugin.zip')
     validate_dh4_archive(dh4_plugin, version)
     validate_dh5_archive(dh5_plugin, version)
     update_metadata = write_update_metadata(dh5_plugin, version)
+    update_metadata_sig = sign_update_metadata(
+        update_metadata,
+        key_file=args.key_file,
+        require_signed=args.require_signed,
+    )
 
     # Explicit source allowlist: never ship downloaded SDKs, build output, private keys, or git internals.
     source = Path(f'dist/BuffBot-{version}-source.zip')
@@ -126,15 +199,20 @@ def main():
         dh4_plugin,
         dh5_plugin,
         update_metadata,
+    ]
+    if update_metadata_sig is not None:
+        files.append(update_metadata_sig)
+    files.extend([
         source,
         Path('dist/contracts.json'),
         Path('dist/version.json'),
-    ]
+    ])
     Path('dist/SHA256SUMS.txt').write_text(
         ''.join(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n' for p in files),
         encoding='utf-8',
     )
-    print('PASS DH 4 and DH 5 installers verified; plugin.metadata, source archive, and SHA256SUMS.txt created')
+    sig_note = ' + plugin.metadata.sig' if update_metadata_sig is not None else ' (unsigned)'
+    print(f'PASS DH 4 and DH 5 installers verified; plugin.metadata{sig_note}, source archive, and SHA256SUMS.txt created')
 
 
 if __name__ == '__main__':

@@ -11,8 +11,15 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from package import UPDATE_SOURCE_URL, iter_source_files, validate_dh5_archive, write_update_metadata
-from sign_dh5 import package_dh5
+from package import (
+    UPDATE_SOURCE_URL,
+    compute_feed_sequence,
+    iter_source_files,
+    sign_update_metadata,
+    validate_dh5_archive,
+    write_update_metadata,
+)
+from sign_dh5 import _find_openssl, _run_quiet, _tool_env, package_dh5
 from version import bump, classify, code_changed, commit_level
 
 
@@ -315,7 +322,7 @@ class PackagingSecurityAndDocsTests(unittest.TestCase):
         self.assertEqual(missing, [], f'Settings properties missing from README.md: {missing}')
         for required in (
             'Core (Always On)', 'Secondary (Nice to Have)', 'Pre-Fight (Combat Prep)',
-            'CompactPill', 'ChipStrip',
+            'CompactPill', 'ChipStrip', 'RadialRing',
             'EberronGold', 'CannithArcane', 'FeywildTwilight',
             'dh4-plugin.zip', 'dh5-plugin.zip', '/bb',
             '7b64d8f2-9c31-4e7a-a8b5-1f42c8903d61',
@@ -361,7 +368,7 @@ class PackagingSecurityAndDocsTests(unittest.TestCase):
             self.assertEqual(feed['ProductInfoUrl'], 'https://github.com/Hagaygur/Buff-Bot')
             self.assertEqual(feed['UpdateSource'], UPDATE_SOURCE_URL)
             self.assertEqual(feed['CurrentVersion'], '1.0.1.0')
-            self.assertEqual(feed['Sequence'], 0)
+            self.assertEqual(feed['Sequence'], 1000001)
             self.assertIsNone(feed['MinimumVersion'])
             self.assertEqual(len(feed['AllowedVersions']), 1)
             entry = feed['AllowedVersions'][0]
@@ -373,6 +380,58 @@ class PackagingSecurityAndDocsTests(unittest.TestCase):
             self.assertEqual(len(entry['Checksum']), 128)
             self.assertEqual(entry['Checksum'], expected_sha512)
             self.assertEqual(entry['Checksum'], entry['Checksum'].upper())
+
+    def test_compute_feed_sequence_monotonic(self):
+        self.assertEqual(compute_feed_sequence('1.0.0'), 1_000_000)
+        self.assertEqual(compute_feed_sequence('1.0.1'), 1_000_001)
+        self.assertEqual(compute_feed_sequence('1.1.0'), 1_001_000)
+        self.assertEqual(compute_feed_sequence('2.0.0'), 2_000_000)
+        ordered = [compute_feed_sequence(v) for v in ('0.9.9', '1.0.0', '1.0.1', '1.0.2', '1.1.0', '1.2.3', '2.0.0')]
+        self.assertEqual(ordered, sorted(set(ordered)))
+        for bad in ('v1.1.0', '1.1', '1.1.0.0', '1.1000.0', '1.0.1000', 'abc'):
+            with self.assertRaises(ValueError):
+                compute_feed_sequence(bad)
+
+    def test_sign_update_metadata_rsa_sha256_and_require_signed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            dh5_zip = root / 'BuffBot-1.1.0-dh5-plugin.zip'
+            dh5_zip.write_bytes(b'PK\x03\x04dh5-signed-feed-test')
+            meta_path = write_update_metadata(dh5_zip, '1.1.0', output_path=root / 'dist' / 'plugin.metadata')
+            self.assertEqual(json.loads(meta_path.read_text(encoding='utf-8'))['Sequence'], 1_001_000)
+
+            with patch.dict(os.environ, {'DH_AUTHOR_KEY_FILE': '', 'DH_AUTHOR_KEY_B64': '', 'DH5_AUTHOR_KEY_B64': ''}, clear=False):
+                self.assertIsNone(sign_update_metadata(meta_path, key_file=None, require_signed=False))
+                self.assertFalse((root / 'dist' / 'plugin.metadata.sig').exists())
+                with self.assertRaisesRegex(RuntimeError, 'DH 5 signing key is required'):
+                    sign_update_metadata(meta_path, key_file=None, require_signed=True)
+
+            # Generate an ephemeral RSA-2048 key and verify real RSA-SHA256 signing + tamper rejection.
+            openssl = _find_openssl()
+            env = _tool_env()
+            key_path = root / 'ephemeral.key'
+            pub_path = root / 'ephemeral.pem'
+            _run_quiet([openssl, 'genpkey', '-algorithm', 'RSA', '-pkeyopt', 'rsa_keygen_bits:2048', '-out', str(key_path)], env)
+            pub_pem = _run_quiet([openssl, 'pkey', '-in', str(key_path), '-pubout'], env)
+            pub_path.write_bytes(pub_pem)
+
+            sig_path = sign_update_metadata(meta_path, key_file=str(key_path), require_signed=True)
+            self.assertEqual(sig_path, root / 'dist' / 'plugin.metadata.sig')
+            self.assertTrue(sig_path.is_file())
+            self.assertGreater(sig_path.stat().st_size, 0)
+
+            # Independent verification passes on original bytes and fails on tampered bytes.
+            _run_quiet(
+                [openssl, 'dgst', '-sha256', '-verify', str(pub_path), '-signature', str(sig_path), str(meta_path)],
+                env,
+            )
+            tampered = root / 'dist' / 'plugin.metadata.tampered'
+            tampered.write_bytes(meta_path.read_bytes() + b' ')
+            verify_tampered = subprocess.run(
+                [openssl, 'dgst', '-sha256', '-verify', str(pub_path), '-signature', str(sig_path), str(tampered)],
+                env=env, capture_output=True, shell=False, timeout=30,
+            )
+            self.assertNotEqual(verify_tampered.returncode, 0, 'Tampered metadata must fail RSA-SHA256 verification')
 
 
 if __name__ == '__main__':

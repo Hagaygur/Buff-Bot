@@ -21,6 +21,7 @@ public sealed class BuffConfigControl : UserControl
     private readonly Panel _headerPanel;
     private readonly CheckBox _chkEnabled;
     private readonly Button _btnCastNext;
+    private readonly Button _btnCastAll;
     private readonly Button _btnArmPrep;
     private readonly Button _btnSnooze;
     private readonly ComboBox _cmbTheme;
@@ -39,6 +40,9 @@ public sealed class BuffConfigControl : UserControl
     private readonly NumericUpDown _numSlot;
     private readonly NumericUpDown _numEarlyRefresh;
     private readonly NumericUpDown _numCooldownOverride;
+    private readonly NumericUpDown _numAnimOverride;
+    private readonly ComboBox _cmbExtendMode;
+    private readonly Label _lblExtendStatus;
     private readonly CheckBox _chkBuffEnabled;
     private readonly Button _btnAddOrUpdateBuff;
     private readonly Button _btnRemoveBuff;
@@ -56,20 +60,32 @@ public sealed class BuffConfigControl : UserControl
     private readonly TextBox _txtHkPreFight;
     private readonly TextBox _txtHkSnooze;
     private readonly TextBox _txtHkToggle;
+    private readonly TextBox _txtHkCastAll;
+    private readonly TextBox _txtHkCastAllEssential;
+    private readonly TextBox _txtHkCastAllOptional;
+    private readonly TextBox _txtHkCastAllPreFight;
+    private readonly TextBox _txtHkCancelCastAll;
     private readonly Button _btnApplyHotkeys;
     private readonly CheckBox _chkSuppressTown;
     private readonly CheckBox _chkSuppressDead;
     private readonly CheckBox _chkAutoLearn;
     private readonly CheckBox _chkUnifiedOpt;
     private readonly CheckBox _chkUnifiedPrep;
+    private readonly CheckBox _chkRespectGcdSingle;
+    private readonly CheckBox _chkStopOnUserAction;
     private readonly NumericUpDown _numGlobalEarly;
     private readonly NumericUpDown _numLongEarly;
     private readonly NumericUpDown _numPendingGrace;
     private readonly NumericUpDown _numPreFightWindow;
     private readonly NumericUpDown _numSnoozeSeconds;
+    private readonly NumericUpDown _numCastAnimDelay;
+    private readonly NumericUpDown _numGcdFloor;
+    private readonly NumericUpDown _numCastRetryInterval;
+    private readonly NumericUpDown _numMaxRetries;
 
-    // Tab 3: Micro-HUD
+    // Tab 3: Micro-HUD & Behavior
     private readonly CheckBox _chkHudEnabled;
+    private readonly CheckBox _chkSingleButtonCastAll;
     private readonly CheckBox _chkAutoHide;
     private readonly CheckBox _chkShowOptionalHud;
     private readonly CheckBox _chkExcludeCapture;
@@ -104,19 +120,20 @@ public sealed class BuffConfigControl : UserControl
         // Header bar
         _headerPanel = new Panel { Dock = DockStyle.Top, Height = 56, Padding = new Padding(10, 8, 10, 6) };
         _chkEnabled = new CheckBox { Text = "Enabled", AutoSize = true, Location = new Point(10, 8) };
-        _btnCastNext = new Button { Text = "Cast Next", Size = new Size(82, 24), Location = new Point(88, 5), FlatStyle = FlatStyle.Flat };
-        _btnArmPrep = new Button { Text = "Arm Prep", Size = new Size(78, 24), Location = new Point(176, 5), FlatStyle = FlatStyle.Flat };
-        _btnSnooze = new Button { Text = "Snooze #1", Size = new Size(80, 24), Location = new Point(260, 5), FlatStyle = FlatStyle.Flat };
-        _cmbTheme = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 175, Location = new Point(348, 6) };
+        _btnCastNext = new Button { Text = "Cast Next", Size = new Size(76, 24), Location = new Point(84, 5), FlatStyle = FlatStyle.Flat };
+        _btnCastAll = new Button { Text = "Cast All", Size = new Size(70, 24), Location = new Point(164, 5), FlatStyle = FlatStyle.Flat };
+        _btnArmPrep = new Button { Text = "Arm Prep", Size = new Size(74, 24), Location = new Point(238, 5), FlatStyle = FlatStyle.Flat };
+        _btnSnooze = new Button { Text = "Snooze #1", Size = new Size(76, 24), Location = new Point(316, 5), FlatStyle = FlatStyle.Flat };
+        _cmbTheme = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 148, Location = new Point(396, 6) };
         foreach (var palette in UiThemePalette.All)
             _cmbTheme.Items.Add(palette.DisplayName);
-        _lblStatus = new Label { AutoSize = false, Location = new Point(10, 34), Size = new Size(520, 18), Text = _currentSnapshot.StatusLine };
+        _lblStatus = new Label { AutoSize = false, Location = new Point(10, 34), Size = new Size(534, 18), Text = _currentSnapshot.StatusLine };
 
-        _headerPanel.Controls.AddRange([_chkEnabled, _btnCastNext, _btnArmPrep, _btnSnooze, _cmbTheme, _lblStatus]);
+        _headerPanel.Controls.AddRange([_chkEnabled, _btnCastNext, _btnCastAll, _btnArmPrep, _btnSnooze, _cmbTheme, _lblStatus]);
 
         // Footer quick-command bar
         _footerPanel = new Panel { Dock = DockStyle.Bottom, Height = 52, Padding = new Padding(10, 6, 10, 6) };
-        _txtCommand = new TextBox { Location = new Point(10, 6), Width = 420, PlaceholderText = "/bb status | cast | prep | snooze | hud | theme ..." };
+        _txtCommand = new TextBox { Location = new Point(10, 6), Width = 420, PlaceholderText = "/bb status | cast | castall [core|opt|prep] | stop | delay <s|gcd <s> ..." };
         _btnRunCommand = new Button { Text = "Run", Size = new Size(70, 23), Location = new Point(436, 5), FlatStyle = FlatStyle.Flat };
         _lblCommandOutput = new Label { AutoSize = false, Location = new Point(10, 31), Size = new Size(520, 18), Text = "Ready." };
         _footerPanel.Controls.AddRange([_txtCommand, _btnRunCommand, _lblCommandOutput]);
@@ -137,10 +154,11 @@ public sealed class BuffConfigControl : UserControl
             ShowGroups = true,
             MultiSelect = false
         };
-        _lvBuffs.Columns.Add("Buff", 170);
-        _lvBuffs.Columns.Add("Cast Source", 105);
-        _lvBuffs.Columns.Add("State", 95);
-        _lvBuffs.Columns.Add("DIDs", 110);
+        _lvBuffs.Columns.Add("Buff", 145);
+        _lvBuffs.Columns.Add("Cast Source", 95);
+        _lvBuffs.Columns.Add("State", 85);
+        _lvBuffs.Columns.Add("Extend", 115);
+        _lvBuffs.Columns.Add("DIDs", 95);
 
         _grpCore = new ListViewGroup(BuffCategory.Essential.DisplayName());
         _grpOptional = new ListViewGroup(BuffCategory.Optional.DisplayName());
@@ -151,7 +169,7 @@ public sealed class BuffConfigControl : UserControl
         var bottomBuffs = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Vertical, SplitterDistance = 300 };
 
         // Left: Buff Editor
-        var pnlEditor = new Panel { Dock = DockStyle.Fill, Padding = new Padding(6) };
+        var pnlEditor = new Panel { Dock = DockStyle.Fill, Padding = new Padding(6), AutoScroll = true };
         int y = 6;
         pnlEditor.Controls.Add(new Label { Text = "Name:", Location = new Point(6, y + 3), AutoSize = true });
         _txtBuffName = new TextBox { Location = new Point(78, y), Width = 200 };
@@ -173,10 +191,29 @@ public sealed class BuffConfigControl : UserControl
         pnlEditor.Controls.Add(new Label { Text = "CD (s):", Location = new Point(142, y + 3), AutoSize = true });
         _numCooldownOverride = new NumericUpDown { Location = new Point(186, y), Width = 62, Minimum = 0, Maximum = 3600, DecimalPlaces = 1 };
         y += 26;
-        _chkBuffEnabled = new CheckBox { Text = "Enabled", Checked = true, AutoSize = true, Location = new Point(6, y + 2) };
-        _btnAddOrUpdateBuff = new Button { Text = "Save Buff", Size = new Size(88, 24), Location = new Point(92, y), FlatStyle = FlatStyle.Flat };
-        _btnRemoveBuff = new Button { Text = "Remove", Size = new Size(76, 24), Location = new Point(186, y), FlatStyle = FlatStyle.Flat };
-        pnlEditor.Controls.AddRange([_txtBuffName, _cmbBuffCategory, _numHotbar, _numSlot, _numEarlyRefresh, _numCooldownOverride, _chkBuffEnabled, _btnAddOrUpdateBuff, _btnRemoveBuff]);
+        pnlEditor.Controls.Add(new Label { Text = "Anim (s):", Location = new Point(6, y + 3), AutoSize = true });
+        _numAnimOverride = new NumericUpDown { Location = new Point(78, y), Width = 58, Minimum = 0, Maximum = 6, DecimalPlaces = 2, Increment = 0.05m };
+        _chkBuffEnabled = new CheckBox { Text = "Enabled", Checked = true, AutoSize = true, Location = new Point(146, y + 2) };
+        y += 26;
+        pnlEditor.Controls.Add(new Label { Text = "Extend:", Location = new Point(6, y + 3), AutoSize = true });
+        _cmbExtendMode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(78, y), Width = 148 };
+        _cmbExtendMode.Items.Add(BuffExtendMode.Standard.DisplayName());
+        _cmbExtendMode.Items.Add(BuffExtendMode.AlwaysOn.DisplayName());
+        _cmbExtendMode.Items.Add(BuffExtendMode.AlwaysOff.DisplayName());
+        _cmbExtendMode.SelectedIndex = 0;
+        _cmbExtendMode.Enabled = _currentSnapshot.CharacterHasExtend;
+        y += 24;
+        _lblExtendStatus = new Label
+        {
+            AutoSize = false,
+            Location = new Point(6, y),
+            Size = new Size(276, 30),
+            Text = FormatExtendStatusLabel(_currentSnapshot.CharacterHasExtend, 1, 1)
+        };
+        y += 32;
+        _btnAddOrUpdateBuff = new Button { Text = "Save Buff", Size = new Size(88, 24), Location = new Point(78, y), FlatStyle = FlatStyle.Flat };
+        _btnRemoveBuff = new Button { Text = "Remove", Size = new Size(76, 24), Location = new Point(172, y), FlatStyle = FlatStyle.Flat };
+        pnlEditor.Controls.AddRange([_txtBuffName, _cmbBuffCategory, _numHotbar, _numSlot, _numEarlyRefresh, _numCooldownOverride, _numAnimOverride, _chkBuffEnabled, _cmbExtendMode, _lblExtendStatus, _btnAddOrUpdateBuff, _btnRemoveBuff]);
         bottomBuffs.Panel1.Controls.Add(pnlEditor);
 
         // Right: Active Buffs Quick Importer
@@ -207,6 +244,11 @@ public sealed class BuffConfigControl : UserControl
         _txtHkPreFight = AddLabeledTextBox(pnlRules, "Pre-Fight Cast:", 10, ref ry);
         _txtHkSnooze = AddLabeledTextBox(pnlRules, "Snooze #1:", 10, ref ry);
         _txtHkToggle = AddLabeledTextBox(pnlRules, "Toggle Plugin:", 10, ref ry);
+        _txtHkCastAll = AddLabeledTextBox(pnlRules, "Cast All:", 10, ref ry);
+        _txtHkCastAllEssential = AddLabeledTextBox(pnlRules, "Cast All Core:", 10, ref ry);
+        _txtHkCastAllOptional = AddLabeledTextBox(pnlRules, "Cast All Sec:", 10, ref ry);
+        _txtHkCastAllPreFight = AddLabeledTextBox(pnlRules, "Cast All Prep:", 10, ref ry);
+        _txtHkCancelCastAll = AddLabeledTextBox(pnlRules, "Cancel Cast All:", 10, ref ry);
         _btnApplyHotkeys = new Button { Text = "Apply Hotkeys", Location = new Point(120, ry), Size = new Size(120, 25), FlatStyle = FlatStyle.Flat };
         pnlRules.Controls.Add(_btnApplyHotkeys);
 
@@ -216,20 +258,30 @@ public sealed class BuffConfigControl : UserControl
         _chkSuppressDead = new CheckBox { Text = "Suppress While Dead", AutoSize = true, Location = new Point(col2X, cy) }; cy += 24;
         _chkAutoLearn = new CheckBox { Text = "Auto-Learn Effect DIDs", AutoSize = true, Location = new Point(col2X, cy) }; cy += 24;
         _chkUnifiedOpt = new CheckBox { Text = "Unified includes Secondary", AutoSize = true, Location = new Point(col2X, cy) }; cy += 24;
-        _chkUnifiedPrep = new CheckBox { Text = "Unified includes Armed Prep", AutoSize = true, Location = new Point(col2X, cy) }; cy += 28;
+        _chkUnifiedPrep = new CheckBox { Text = "Unified includes Armed Prep", AutoSize = true, Location = new Point(col2X, cy) }; cy += 24;
+        _chkRespectGcdSingle = new CheckBox { Text = "Respect GCD on Single Cast", AutoSize = true, Location = new Point(col2X, cy) }; cy += 24;
+        _chkStopOnUserAction = new CheckBox { Text = "Stop Cast All on User Action", AutoSize = true, Location = new Point(col2X, cy) }; cy += 28;
         _numGlobalEarly = AddLabeledNumeric(pnlRules, "Early Refresh (s):", col2X, ref cy, 0, 300, 1);
         _numLongEarly = AddLabeledNumeric(pnlRules, "Long Buff Early (s):", col2X, ref cy, 0, 600, 1);
         _numPendingGrace = AddLabeledNumeric(pnlRules, "Pending Grace (s):", col2X, ref cy, 0.3m, 10, 1);
         _numPreFightWindow = AddLabeledNumeric(pnlRules, "Pre-Fight Window (s):", col2X, ref cy, 5, 180, 0);
         _numSnoozeSeconds = AddLabeledNumeric(pnlRules, "Snooze Duration (s):", col2X, ref cy, 5, 600, 0);
-        pnlRules.Controls.AddRange([_chkSuppressTown, _chkSuppressDead, _chkAutoLearn, _chkUnifiedOpt, _chkUnifiedPrep]);
+        _numCastAnimDelay = AddLabeledNumeric(pnlRules, "Cast Anim Delay (s):", col2X, ref cy, 0.0m, 4.0m, 2);
+        _numCastAnimDelay.Increment = 0.05m;
+        _numGcdFloor = AddLabeledNumeric(pnlRules, "GCD Floor (s):", col2X, ref cy, 0.0m, 3.0m, 2);
+        _numGcdFloor.Increment = 0.05m;
+        _numCastRetryInterval = AddLabeledNumeric(pnlRules, "Retry Interval (s):", col2X, ref cy, 0.25m, 2.0m, 2);
+        _numCastRetryInterval.Increment = 0.05m;
+        _numMaxRetries = AddLabeledNumeric(pnlRules, "Max Retries / Buff:", col2X, ref cy, 2, 30, 0);
+        pnlRules.Controls.AddRange([_chkSuppressTown, _chkSuppressDead, _chkAutoLearn, _chkUnifiedOpt, _chkUnifiedPrep, _chkRespectGcdSingle, _chkStopOnUserAction]);
         tabRules.Controls.Add(pnlRules);
 
-        // --- Tab 3: Micro-HUD ---
-        var tabHud = new TabPage("Micro-HUD");
-        var pnlHud = new Panel { Dock = DockStyle.Fill, Padding = new Padding(12) };
+        // --- Tab 3: Micro-HUD & Behavior ---
+        var tabHud = new TabPage("Micro-HUD & Behavior");
+        var pnlHud = new Panel { Dock = DockStyle.Fill, Padding = new Padding(12), AutoScroll = true };
         int hy = 10;
         _chkHudEnabled = new CheckBox { Text = "Show Peripheral Micro-HUD", AutoSize = true, Location = new Point(12, hy) }; hy += 26;
+        _chkSingleButtonCastAll = new CheckBox { Text = "Single-button casts full queue one after another", AutoSize = true, Location = new Point(12, hy) }; hy += 26;
         _chkAutoHide = new CheckBox { Text = "Auto-Hide When All Buffs Active", AutoSize = true, Location = new Point(12, hy) }; hy += 26;
         _chkShowOptionalHud = new CheckBox { Text = "Show Secondary Buffs on HUD", AutoSize = true, Location = new Point(12, hy) }; hy += 26;
         _chkExcludeCapture = new CheckBox { Text = "Exclude HUD from Screen Capture (WDA)", AutoSize = true, Location = new Point(12, hy) }; hy += 30;
@@ -237,13 +289,14 @@ public sealed class BuffConfigControl : UserControl
         _cmbHudStyle = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(120, hy), Width = 160 };
         _cmbHudStyle.Items.Add("Compact Pill");
         _cmbHudStyle.Items.Add("Chip Strip");
+        _cmbHudStyle.Items.Add("Radial Ring");
         hy += 30;
         _numHudOpacity = AddLabeledNumeric(pnlHud, "Opacity (20-255):", 12, ref hy, HudPresentation.MinOpacity, HudPresentation.MaxOpacity, 0);
         _numFontSize = AddLabeledNumeric(pnlHud, "Font Size (10-36):", 12, ref hy, HudPresentation.MinFontSizePixels, HudPresentation.MaxFontSizePixels, 0);
         hy += 8;
         _chkPreviewHud = new CheckBox { Text = "Preview Sample HUD", AutoSize = true, Location = new Point(12, hy) }; hy += 26;
         _chkEditPosition = new CheckBox { Text = "Drag-to-Move Mode (saves on MouseUp)", AutoSize = true, Location = new Point(12, hy) };
-        pnlHud.Controls.AddRange([_chkHudEnabled, _chkAutoHide, _chkShowOptionalHud, _chkExcludeCapture, _cmbHudStyle, _chkPreviewHud, _chkEditPosition]);
+        pnlHud.Controls.AddRange([_chkHudEnabled, _chkSingleButtonCastAll, _chkAutoHide, _chkShowOptionalHud, _chkExcludeCapture, _cmbHudStyle, _chkPreviewHud, _chkEditPosition]);
         tabHud.Controls.Add(pnlHud);
 
         _tabs.TabPages.AddRange([tabBuffs, tabRules, tabHud]);
@@ -283,7 +336,10 @@ public sealed class BuffConfigControl : UserControl
 
         _currentSnapshot = snapshot;
         _currentSettings = settings;
-        _lblStatus.Text = snapshot.StatusLine;
+        bool seqActive = snapshot.CastSequence is { Active: true };
+        _btnCastAll.Text = seqActive ? "Stop" : "Cast All";
+        _lblStatus.Text = seqActive ? snapshot.CastSequence!.StatusText : snapshot.StatusLine;
+        UpdateExtendEditorUi();
         RefreshBuffListView();
     }
 
@@ -344,6 +400,18 @@ public sealed class BuffConfigControl : UserControl
         };
 
         _btnCastNext.Click += (_, _) => _lblCommandOutput.Text = _engine.TryCastNext().Message;
+        _btnCastAll.Click += (_, _) =>
+        {
+            if (_currentSnapshot.CastSequence is { Active: true })
+            {
+                _engine.CancelCastAll("Stopped from UI");
+                _lblCommandOutput.Text = "Cast sequence stopped.";
+            }
+            else
+            {
+                _lblCommandOutput.Text = _engine.StartOrToggleCastAll().Message;
+            }
+        };
         _btnArmPrep.Click += (_, _) => _lblCommandOutput.Text = _engine.TogglePreFight();
         _btnSnooze.Click += (_, _) => _lblCommandOutput.Text = _engine.SnoozePrimary();
 
@@ -355,6 +423,8 @@ public sealed class BuffConfigControl : UserControl
         };
 
         _lvBuffs.SelectedIndexChanged += (_, _) => LoadSelectedBuffIntoEditor();
+        _numHotbar.ValueChanged += (_, _) => { if (!_suppressUiEvents) UpdateExtendEditorUi(); };
+        _numSlot.ValueChanged += (_, _) => { if (!_suppressUiEvents) UpdateExtendEditorUi(); };
         _btnAddOrUpdateBuff.Click += (_, _) => SaveBuffFromEditor();
         _btnRemoveBuff.Click += (_, _) => RemoveSelectedBuff();
 
@@ -374,14 +444,21 @@ public sealed class BuffConfigControl : UserControl
         _chkAutoLearn.CheckedChanged += (_, _) => { if (!_suppressUiEvents) _engine.UpdateSettings(s => s.AutoLearnEffectDids = _chkAutoLearn.Checked); };
         _chkUnifiedOpt.CheckedChanged += (_, _) => { if (!_suppressUiEvents) _engine.UpdateSettings(s => s.UnifiedHotkeyIncludesOptional = _chkUnifiedOpt.Checked); };
         _chkUnifiedPrep.CheckedChanged += (_, _) => { if (!_suppressUiEvents) _engine.UpdateSettings(s => s.UnifiedHotkeyIncludesPreFightWhenArmed = _chkUnifiedPrep.Checked); };
+        _chkRespectGcdSingle.CheckedChanged += (_, _) => { if (!_suppressUiEvents) _engine.UpdateSettings(s => s.RespectGlobalCooldownOnSingleCast = _chkRespectGcdSingle.Checked); };
+        _chkStopOnUserAction.CheckedChanged += (_, _) => { if (!_suppressUiEvents) _engine.UpdateSettings(s => s.StopCastAllOnUserAction = _chkStopOnUserAction.Checked); };
 
         _numGlobalEarly.ValueChanged += (_, _) => { if (!_suppressUiEvents) _engine.UpdateSettings(s => s.EarlyRefreshSeconds = (double)_numGlobalEarly.Value); };
         _numLongEarly.ValueChanged += (_, _) => { if (!_suppressUiEvents) _engine.UpdateSettings(s => s.LongBuffEarlyRefreshSeconds = (double)_numLongEarly.Value); };
         _numPendingGrace.ValueChanged += (_, _) => { if (!_suppressUiEvents) _engine.UpdateSettings(s => s.PendingCastGraceSeconds = (double)_numPendingGrace.Value); };
         _numPreFightWindow.ValueChanged += (_, _) => { if (!_suppressUiEvents) _engine.UpdateSettings(s => s.PreFightWindowSeconds = (double)_numPreFightWindow.Value); };
         _numSnoozeSeconds.ValueChanged += (_, _) => { if (!_suppressUiEvents) _engine.UpdateSettings(s => s.SnoozeSeconds = (double)_numSnoozeSeconds.Value); };
+        _numCastAnimDelay.ValueChanged += (_, _) => { if (!_suppressUiEvents) _engine.UpdateSettings(s => s.CastAnimationDelaySeconds = (double)_numCastAnimDelay.Value); };
+        _numGcdFloor.ValueChanged += (_, _) => { if (!_suppressUiEvents) _engine.UpdateSettings(s => s.GlobalCooldownFloorSeconds = (double)_numGcdFloor.Value); };
+        _numCastRetryInterval.ValueChanged += (_, _) => { if (!_suppressUiEvents) _engine.UpdateSettings(s => s.CastRetryIntervalSeconds = (double)_numCastRetryInterval.Value); };
+        _numMaxRetries.ValueChanged += (_, _) => { if (!_suppressUiEvents) _engine.UpdateSettings(s => s.MaxRetriesPerBuff = (int)_numMaxRetries.Value); };
 
         _chkHudEnabled.CheckedChanged += (_, _) => { if (!_suppressUiEvents) _engine.UpdateSettings(s => s.HudEnabled = _chkHudEnabled.Checked); };
+        _chkSingleButtonCastAll.CheckedChanged += (_, _) => { if (!_suppressUiEvents) _engine.UpdateSettings(s => s.SingleButtonCastAll = _chkSingleButtonCastAll.Checked); };
         _chkAutoHide.CheckedChanged += (_, _) => { if (!_suppressUiEvents) _engine.UpdateSettings(s => s.AutoHideWhenAllActive = _chkAutoHide.Checked); };
         _chkShowOptionalHud.CheckedChanged += (_, _) => { if (!_suppressUiEvents) _engine.UpdateSettings(s => s.ShowOptionalOnHud = _chkShowOptionalHud.Checked); };
         _chkExcludeCapture.CheckedChanged += (_, _) => { if (!_suppressUiEvents) _engine.UpdateSettings(s => s.ExcludeFromCapture = _chkExcludeCapture.Checked); };
@@ -442,20 +519,32 @@ public sealed class BuffConfigControl : UserControl
             _txtHkPreFight.Text = s.CastNextPreFightHotkey.Format();
             _txtHkSnooze.Text = s.SnoozeCurrentHotkey.Format();
             _txtHkToggle.Text = s.TogglePluginHotkey.Format();
+            _txtHkCastAll.Text = s.CastAllHotkey.Format();
+            _txtHkCastAllEssential.Text = s.CastAllEssentialHotkey.Format();
+            _txtHkCastAllOptional.Text = s.CastAllOptionalHotkey.Format();
+            _txtHkCastAllPreFight.Text = s.CastAllPreFightHotkey.Format();
+            _txtHkCancelCastAll.Text = s.CancelCastAllHotkey.Format();
 
             _chkSuppressTown.Checked = s.SuppressInTown;
             _chkSuppressDead.Checked = s.SuppressWhileDead;
             _chkAutoLearn.Checked = s.AutoLearnEffectDids;
             _chkUnifiedOpt.Checked = s.UnifiedHotkeyIncludesOptional;
             _chkUnifiedPrep.Checked = s.UnifiedHotkeyIncludesPreFightWhenArmed;
+            _chkRespectGcdSingle.Checked = s.RespectGlobalCooldownOnSingleCast;
+            _chkStopOnUserAction.Checked = s.StopCastAllOnUserAction;
 
             SetNumericSafe(_numGlobalEarly, s.EarlyRefreshSeconds);
             SetNumericSafe(_numLongEarly, s.LongBuffEarlyRefreshSeconds);
             SetNumericSafe(_numPendingGrace, s.PendingCastGraceSeconds);
             SetNumericSafe(_numPreFightWindow, s.PreFightWindowSeconds);
             SetNumericSafe(_numSnoozeSeconds, s.SnoozeSeconds);
+            SetNumericSafe(_numCastAnimDelay, s.CastAnimationDelaySeconds);
+            SetNumericSafe(_numGcdFloor, s.GlobalCooldownFloorSeconds);
+            SetNumericSafe(_numCastRetryInterval, s.CastRetryIntervalSeconds);
+            SetNumericSafe(_numMaxRetries, s.MaxRetriesPerBuff);
 
             _chkHudEnabled.Checked = s.HudEnabled;
+            _chkSingleButtonCastAll.Checked = s.SingleButtonCastAll;
             _chkAutoHide.Checked = s.AutoHideWhenAllActive;
             _chkShowOptionalHud.Checked = s.ShowOptionalOnHud;
             _chkExcludeCapture.Checked = s.ExcludeFromCapture;
@@ -506,6 +595,7 @@ public sealed class BuffConfigControl : UserControl
                 };
                 item.SubItems.Add(def.FormatCastSource());
                 item.SubItems.Add(stateText);
+                item.SubItems.Add(FormatExtendColumnText(def));
                 item.SubItems.Add(didsText);
                 _lvBuffs.Items.Add(item);
 
@@ -538,7 +628,10 @@ public sealed class BuffConfigControl : UserControl
         SetNumericSafe(_numSlot, Math.Max(1, def.Slot));
         SetNumericSafe(_numEarlyRefresh, def.EarlyRefreshSeconds);
         SetNumericSafe(_numCooldownOverride, def.CooldownOverrideSeconds);
+        SetNumericSafe(_numAnimOverride, def.CastAnimationOverrideSeconds);
+        _cmbExtendMode.SelectedIndex = Math.Clamp((int)def.ExtendMode, 0, 2);
         _chkBuffEnabled.Checked = def.Enabled;
+        UpdateExtendEditorUi();
     }
 
     private void SaveBuffFromEditor()
@@ -555,9 +648,24 @@ public sealed class BuffConfigControl : UserControl
         int slot = (int)_numSlot.Value;
         double early = (double)_numEarlyRefresh.Value;
         double cd = (double)_numCooldownOverride.Value;
+        double anim = (double)_numAnimOverride.Value;
         bool enabled = _chkBuffEnabled.Checked;
+        var requestedExtend = (BuffExtendMode)Math.Clamp(_cmbExtendMode.SelectedIndex, 0, 2);
+
+        if (requestedExtend != BuffExtendMode.Standard && !_currentSnapshot.CharacterHasExtend)
+        {
+            _lblCommandOutput.Text = "Cannot set Extend: this character does not have the Extend Spell feat.";
+            return;
+        }
 
         string? selectedId = _lvBuffs.SelectedItems.Count > 0 ? _lvBuffs.SelectedItems[0].Tag as string : null;
+        if (requestedExtend == BuffExtendMode.AlwaysOn
+            && !string.IsNullOrEmpty(selectedId)
+            && _engine.GetBuffSupportsExtend(selectedId) == false)
+        {
+            _lblCommandOutput.Text = $"Cannot set Extend: '{name}' does not accept Extend Spell.";
+            return;
+        }
 
         _engine.UpdateSettings(s =>
         {
@@ -577,7 +685,9 @@ public sealed class BuffConfigControl : UserControl
                     Slot = slot,
                     EarlyRefreshSeconds = early,
                     CooldownOverrideSeconds = cd,
-                    Enabled = enabled
+                    Enabled = enabled,
+                    CastAnimationOverrideSeconds = anim,
+                    ExtendMode = requestedExtend
                 }).Normalize();
             }
             else
@@ -592,13 +702,60 @@ public sealed class BuffConfigControl : UserControl
                     null,
                     early,
                     cd,
-                    enabled).Normalize());
+                    enabled,
+                    anim,
+                    requestedExtend).Normalize());
             }
 
             s.Buffs = list.ToArray();
         });
 
         _lblCommandOutput.Text = $"Saved buff '{name}'.";
+    }
+
+    private void UpdateExtendEditorUi()
+    {
+        bool hasExtend = _currentSnapshot.CharacterHasExtend;
+        _cmbExtendMode.Enabled = hasExtend;
+        _lblExtendStatus.Text = FormatExtendStatusLabel(hasExtend, (int)_numHotbar.Value, (int)_numSlot.Value);
+    }
+
+    private string FormatExtendColumnText(BuffDefinition def)
+    {
+        if (!_currentSnapshot.CharacterHasExtend)
+            return "No Feat";
+
+        string modeText = def.ExtendMode.ShortLabel();
+        if (!def.IsHotbar)
+            return modeText;
+
+        var live = _engine.GetHotbarSlotExtendState(def.Hotbar, def.Slot);
+        if (!live.Found)
+            return modeText;
+
+        return $"{modeText} (Live: {live.LiveMode.ShortLabel()})";
+    }
+
+    private string FormatExtendStatusLabel(bool hasExtend, int hotbar1, int slot1)
+    {
+        if (!hasExtend)
+            return "Extend Feat: Not Trained (per-buff Extend disabled).";
+
+        if (hotbar1 is >= 1 and <= 20 && slot1 is >= 1 and <= 10)
+        {
+            var live = _engine.GetHotbarSlotExtendState(hotbar1, slot1);
+            if (live.Found)
+            {
+                string liveState = (live.MetamagicsOn & MetamagicHelper.MetamagicExtendMask) != 0
+                    ? "On"
+                    : ((live.MetamagicsOff & MetamagicHelper.MetamagicExtendMask) != 0 ? "Off" : "Std");
+                return string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Extend Feat: Detected | Bar {hotbar1} Slot {slot1} live: {liveState} (DH 4 read-only; DH 5 auto-syncs).");
+            }
+        }
+
+        return "Extend Feat: Detected (DH 4 verifies live hotbar slot; DH 5 auto-syncs).";
     }
 
     private void RemoveSelectedBuff()
@@ -662,6 +819,9 @@ public sealed class BuffConfigControl : UserControl
 
         ActiveBuffObservation eff = _importerCandidates[idx];
         var category = (BuffCategory)Math.Clamp(_cmbBuffCategory.SelectedIndex, 0, 2);
+        int hotbar = (int)_numHotbar.Value;
+        int slot = (int)_numSlot.Value;
+        BuffExtendMode initialExtend = _engine.ResolveInitialExtendModeForHotbar(hotbar, slot);
 
         _engine.UpdateSettings(s =>
         {
@@ -671,10 +831,11 @@ public sealed class BuffConfigControl : UserControl
                 eff.Name,
                 eff.Name,
                 category,
-                Hotbar: (int)_numHotbar.Value,
-                Slot: (int)_numSlot.Value,
+                Hotbar: hotbar,
+                Slot: slot,
                 ActionDid: eff.SpellDid,
-                EffectDids: dids).Normalize());
+                EffectDids: dids,
+                ExtendMode: initialExtend).Normalize());
             s.Buffs = list.ToArray();
         });
 
@@ -688,7 +849,12 @@ public sealed class BuffConfigControl : UserControl
             || !HotkeyBinding.TryParse(_txtHkOptional.Text, out var hkOptional)
             || !HotkeyBinding.TryParse(_txtHkPreFight.Text, out var hkPreFight)
             || !HotkeyBinding.TryParse(_txtHkSnooze.Text, out var hkSnooze)
-            || !HotkeyBinding.TryParse(_txtHkToggle.Text, out var hkToggle))
+            || !HotkeyBinding.TryParse(_txtHkToggle.Text, out var hkToggle)
+            || !HotkeyBinding.TryParse(_txtHkCastAll.Text, out var hkCastAll)
+            || !HotkeyBinding.TryParse(_txtHkCastAllEssential.Text, out var hkCastAllEssential)
+            || !HotkeyBinding.TryParse(_txtHkCastAllOptional.Text, out var hkCastAllOptional)
+            || !HotkeyBinding.TryParse(_txtHkCastAllPreFight.Text, out var hkCastAllPreFight)
+            || !HotkeyBinding.TryParse(_txtHkCancelCastAll.Text, out var hkCancelCastAll))
         {
             _lblCommandOutput.Text = "Invalid hotkey format (examples: Ctrl+Shift+B, Alt+F1, None).";
             return;
@@ -702,6 +868,11 @@ public sealed class BuffConfigControl : UserControl
             s.CastNextPreFightHotkey = hkPreFight;
             s.SnoozeCurrentHotkey = hkSnooze;
             s.TogglePluginHotkey = hkToggle;
+            s.CastAllHotkey = hkCastAll;
+            s.CastAllEssentialHotkey = hkCastAllEssential;
+            s.CastAllOptionalHotkey = hkCastAllOptional;
+            s.CastAllPreFightHotkey = hkCastAllPreFight;
+            s.CancelCastAllHotkey = hkCancelCastAll;
         });
 
         _lblCommandOutput.Text = "Hotkeys updated.";

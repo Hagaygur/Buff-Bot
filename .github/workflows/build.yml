@@ -190,7 +190,18 @@ jobs:
           }
           if ($LASTEXITCODE -ne 0) { throw 'DH 5 smoke test failed.' }
       - name: Validate packages and create separate source archive
-        run: python ci/package.py
+        shell: pwsh
+        env:
+          PUBLISH_RELEASE: ${{ steps.version.outputs.publish }}
+          DH_AUTHOR_KEY_B64: ${{ secrets.DH_AUTHOR_KEY_B64 }}
+        run: |
+          $hasKey = -not [string]::IsNullOrWhiteSpace($env:DH_AUTHOR_KEY_B64)
+          if ($hasKey -or $env:PUBLISH_RELEASE -eq 'true') {
+            python ci/package.py --require-signed
+          } else {
+            python ci/package.py
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'Packaging validation failed.' }
       - uses: actions/upload-artifact@v4
         with:
           name: buff-bot-${{ github.sha }}
@@ -199,6 +210,7 @@ jobs:
             dist/*-dh4-plugin.zip
             dist/*-dh5-plugin.zip
             dist/plugin.metadata
+            dist/plugin.metadata.sig
             dist/*-source.zip
             dist/contracts.json
             dist/version.json

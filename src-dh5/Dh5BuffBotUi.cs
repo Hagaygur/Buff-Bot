@@ -18,7 +18,8 @@ internal sealed class Dh5BuffBotUi : IDisposable
     private static readonly string[] HudStyleLabels =
     [
         "Compact Pill (Single Focus)",
-        "Chip Strip (Multi-Buff Row)"
+        "Chip Strip (Multi-Buff Row)",
+        "Radial Ring (Arc + Buff Name)"
     ];
 
     private static readonly string[] ThemeLabels =
@@ -33,6 +34,13 @@ internal sealed class Dh5BuffBotUi : IDisposable
         "Core",
         "Secondary",
         "Pre-Fight"
+    ];
+
+    private static readonly string[] ExtendShortLabels =
+    [
+        "Std",
+        "On",
+        "Off"
     ];
 
     private static readonly string[] AbilityCategoryLabels =
@@ -178,7 +186,11 @@ internal sealed class Dh5BuffBotUi : IDisposable
         double normX = _hudDragPreviewActive ? _hudPreviewX : settings.HudX;
         double normY = _hudDragPreviewActive ? _hudPreviewY : settings.HudY;
 
-        if (frame.Style == HudDisplayStyle.ChipStrip && frame.Chips.Length > 0)
+        if (frame.Style == HudDisplayStyle.RadialRing)
+        {
+            RenderRadialRingHud(frame, snapshot, settings, font, hudFontSize, digitWidth, punctWidth, vpPos, vpSize, normX, normY, editing);
+        }
+        else if (frame.Style == HudDisplayStyle.ChipStrip && frame.Chips.Length > 0)
         {
             RenderChipStripHud(frame, snapshot, settings, font, hudFontSize, digitWidth, punctWidth, vpPos, vpSize, normX, normY, editing);
         }
@@ -208,24 +220,47 @@ internal sealed class Dh5BuffBotUi : IDisposable
         float padX = 9f;
         float gap = 8f;
 
-        string title = string.IsNullOrWhiteSpace(frame.PrimaryTitle) ? "Buff Bot" : frame.PrimaryTitle;
+        bool seqActive = snapshot.CastSequence is { Active: true };
+        bool showGcdIndicator = !seqActive
+            && (snapshot.IsActivelyCasting || snapshot.GlobalCooldownRemainingSeconds > BuffCooldownTracker.GlobalGateEpsilonSeconds);
+
+        string title = seqActive
+            ? snapshot.CastSequence!.StatusText
+            : (string.IsNullOrWhiteSpace(frame.PrimaryTitle) ? "Buff Bot" : frame.PrimaryTitle);
         string timerText = frame.PrimaryTimerText ?? "";
         var timerSlot = TabularMetrics.LayoutCountdownSlot(timerText, digitWidth, punctWidth);
         string extraBadge = frame.ExtraQueueCount > 0
             ? string.Create(CultureInfo.InvariantCulture, $"+{frame.ExtraQueueCount}")
             : "";
-        string prepLabel = snapshot.PreFightArmed
-            ? string.Create(CultureInfo.InvariantCulture, $"Prep {snapshot.PreFightRemainingSeconds:0.0}s")
-            : "Prep";
+        string gcdBadge = showGcdIndicator
+            ? (snapshot.IsActivelyCasting
+                ? "CAST"
+                : string.Create(CultureInfo.InvariantCulture, $"GCD {snapshot.GlobalCooldownRemainingSeconds:0.0}s"))
+            : "";
+        string rightBtnLabel = seqActive
+            ? "Stop"
+            : (snapshot.PreFightArmed
+                ? string.Create(CultureInfo.InvariantCulture, $"Prep {snapshot.PreFightRemainingSeconds:0.0}s")
+                : "Prep");
 
-        float titleW = Math.Clamp(MeasureTextSize(font, fontSize, title).X, 42f, 210f);
+        // Fixed template widths guarantee 0.000 px horizontal layout jitter across countdown/sequence ticks.
+        float titleW = seqActive
+            ? Math.Clamp(MeasureTextSize(font, fontSize, "Casting 99/99 • Animation 9.9s").X, 150f, 230f)
+            : Math.Clamp(MeasureTextSize(font, fontSize, title).X, 42f, 210f);
         float extraW = extraBadge.Length > 0 ? MeasureTextSize(font, fontSize * 0.88f, extraBadge).X + 10f : 0f;
-        float prepW = MeasureTextSize(font, fontSize * 0.85f, snapshot.PreFightArmed ? "Prep 999.9s" : "Prep").X + 12f;
+        float gcdW = showGcdIndicator ? MeasureTextSize(font, fontSize * 0.85f, "GCD 9.9s").X + 10f : 0f;
+        string rightBtnTemplate = seqActive
+            ? "Stop"
+            : (snapshot.PreFightArmed ? "Prep 999.9s" : "Prep");
+        float prepW = MeasureTextSize(font, fontSize * 0.85f, rightBtnTemplate).X + 12f;
 
-        float pillWidth = accentBarWidth + padX + titleW + gap + (float)timerSlot.SlotWidthPx
+        float microRingSlotW = 16f;
+        float microRingGap = 5f;
+        float pillWidth = accentBarWidth + padX + titleW + gap + microRingSlotW + microRingGap + (float)timerSlot.SlotWidthPx
             + (extraW > 0f ? gap + extraW : 0f)
+            + (gcdW > 0f ? gap + gcdW : 0f)
             + gap + prepW + padX;
-        pillWidth = Math.Clamp(pillWidth, 160f, Math.Min(520f, vpSize.X - 16f));
+        pillWidth = Math.Clamp(pillWidth, 176f, Math.Min(600f, vpSize.X - 16f));
 
         var (winX, winY) = HudPresentation.ComputeWindowPosition(
             (int)Math.Round(vpPos.X),
@@ -295,6 +330,23 @@ internal sealed class Dh5BuffBotUi : IDisposable
             }
             cursorX += titleW + gap;
 
+            // Fixed 16px micro-radial arc slot right before tabular countdown (0.000 px horizontal jitter)
+            Vector2 microCenter = new(cursorX + microRingSlotW * 0.5f, p0.Y + pillHeight * 0.5f);
+            float microRadius = 6f;
+            uint microTrackCol = ArgbToImU32(WithAlpha(_palette.OutlineArgb, Math.Clamp(frame.OpacityByte / 2, 42, 125)));
+            dl.AddCircle(microCenter, microRadius, microTrackCol, 24, 1.8f);
+            if (frame.ProgressFraction is double microFrac && double.IsFinite(microFrac) && microFrac > 0.001)
+            {
+                float clampedFrac = (float)Math.Clamp(microFrac, 0.0, 1.0);
+                float startAngle = -MathF.PI * 0.5f;
+                float endAngle = startAngle + (MathF.PI * 2f * clampedFrac);
+                int arcAlpha = frame.IsAmbientHealthy ? Math.Clamp(frame.OpacityByte + 35, 110, 210) : 240;
+                dl.PathClear();
+                dl.PathArcTo(microCenter, microRadius, startAngle, endAngle, 24);
+                dl.PathStroke(ArgbToImU32(WithAlpha(frame.AccentColorArgb, arcAlpha)), 1.8f, ImDrawFlags.None);
+            }
+            cursorX += microRingSlotW + microRingGap;
+
             // 0.000 px zero-jitter tabular countdown slot (right-aligned inside fixed slot)
             float timerX = cursorX + (float)timerSlot.RightAlignedOffsetPx;
             dl.AddText(font, fontSize, new Vector2(timerX, textY), ArgbToImU32(frame.AccentColorArgb), timerSlot.Text);
@@ -318,7 +370,25 @@ internal sealed class Dh5BuffBotUi : IDisposable
                 cursorX += extraW;
             }
 
-            // Tiny [Prep] button on the right
+            // Subtle fixed-template GCD/CAST badge (0.000 px jitter)
+            if (gcdW > 0f)
+            {
+                cursorX += gap;
+                float gcdH = Math.Max(16f, pillHeight - 10f);
+                float gcdY = p0.Y + (pillHeight - gcdH) * 0.5f;
+                Vector2 g0 = new(cursorX, gcdY);
+                Vector2 g1 = new(cursorX + gcdW, gcdY + gcdH);
+                dl.AddRectFilled(g0, g1, ArgbToImU32(WithAlpha(_palette.SurfaceControlArgb, Math.Min(240, frame.OpacityByte + 15))), 4f);
+                dl.AddText(
+                    font,
+                    fontSize * 0.82f,
+                    new Vector2(cursorX + 5f, p0.Y + (pillHeight - fontSize * 0.82f) * 0.5f),
+                    ArgbToImU32(_palette.PendingAccentArgb),
+                    gcdBadge);
+                cursorX += gcdW;
+            }
+
+            // Tiny [Prep] or [Stop] button on the right
             cursorX += gap;
             float prepBtnH = Math.Max(18f, pillHeight - 8f);
             float prepBtnY = p0.Y + (pillHeight - prepBtnH) * 0.5f;
@@ -326,10 +396,12 @@ internal sealed class Dh5BuffBotUi : IDisposable
             Vector2 prepMax = new(cursorX + prepW, prepBtnY + prepBtnH);
 
             bool prepHovered = IsMouseInRect(prepMin, prepMax);
-            uint prepBg = snapshot.PreFightArmed
-                ? ArgbToImU32(WithAlpha(_palette.PreFightAccentArgb, prepHovered ? 235 : 195))
-                : ArgbToImU32(WithAlpha(_palette.SurfaceControlArgb, prepHovered ? 235 : 185));
-            uint prepTextCol = snapshot.PreFightArmed
+            uint prepBg = seqActive
+                ? ArgbToImU32(WithAlpha(_palette.EssentialAccentArgb, prepHovered ? 245 : 210))
+                : (snapshot.PreFightArmed
+                    ? ArgbToImU32(WithAlpha(_palette.PreFightAccentArgb, prepHovered ? 235 : 195))
+                    : ArgbToImU32(WithAlpha(_palette.SurfaceControlArgb, prepHovered ? 235 : 185)));
+            uint prepTextCol = (seqActive || snapshot.PreFightArmed)
                 ? ArgbToImU32(_palette.SurfaceBaseArgb)
                 : ArgbToImU32(_palette.TextPrimaryArgb);
 
@@ -339,7 +411,7 @@ internal sealed class Dh5BuffBotUi : IDisposable
                 fontSize * 0.82f,
                 new Vector2(prepMin.X + 6f, p0.Y + (pillHeight - fontSize * 0.82f) * 0.5f),
                 prepTextCol,
-                prepLabel);
+                rightBtnLabel);
 
             // Interactive hitboxes & drag-to-move (saving ONLY on mouse release)
             HandleHudInteraction(
@@ -351,9 +423,263 @@ internal sealed class Dh5BuffBotUi : IDisposable
                 vpSize,
                 size,
                 editing,
-                onMainLeftClick: () => _ = _engine.CastNextBuff(categoryFilter: null),
+                onMainLeftClick: () =>
+                {
+                    if (settings.SingleButtonCastAll)
+                        _ = _engine.StartOrToggleCastAll(categoryFilter: null, respectUnifiedScopeSettings: true);
+                    else
+                        _ = _engine.CastNextBuff(categoryFilter: null);
+                },
                 onMainRightClick: () => _ = _engine.SnoozePrimaryBuff(),
-                onPrepClick: () => _engine.TogglePreFight(),
+                onPrepClick: () =>
+                {
+                    if (seqActive)
+                        _ = _engine.CancelCastAll("Cancelled from Micro-HUD");
+                    else
+                        _engine.TogglePreFight();
+                },
+                tooltipText: BuildPillTooltip(frame, snapshot, settings, editing));
+        }
+        finally
+        {
+            ImGui.End();
+        }
+    }
+
+    private void RenderRadialRingHud(
+        HudRenderFrame frame,
+        BuffHudSnapshot snapshot,
+        Settings settings,
+        ImFontPtr font,
+        float fontSize,
+        float digitWidth,
+        float punctWidth,
+        Vector2 vpPos,
+        Vector2 vpSize,
+        double normX,
+        double normY,
+        bool editing)
+    {
+        // Compact peripheral radial widget: ~52-56px ring + fixed-width clipped buff name + compact [Prep]/[Stop] (0.000 px width jitter).
+        float ringDiameter = Math.Clamp(fontSize * 3.85f, 52f, 64f);
+        float widgetHeight = ringDiameter + 12f;
+        float accentBarWidth = 3f;
+        float padX = 9f;
+        float gap = 9f;
+
+        bool seqActive = snapshot.CastSequence is { Active: true };
+        bool showGcdIndicator = !seqActive
+            && (snapshot.IsActivelyCasting || snapshot.GlobalCooldownRemainingSeconds > BuffCooldownTracker.GlobalGateEpsilonSeconds);
+
+        string title = seqActive
+            ? snapshot.CastSequence!.StatusText
+            : (string.IsNullOrWhiteSpace(frame.PrimaryTitle) ? "Buff Bot" : frame.PrimaryTitle);
+        string timerText = frame.PrimaryTimerText ?? "";
+
+        string subtitle;
+        if (seqActive)
+        {
+            subtitle = "Cast All active";
+        }
+        else if (!string.IsNullOrEmpty(frame.NextRefreshHint))
+        {
+            subtitle = frame.NextRefreshHint;
+        }
+        else if (frame.ExtraQueueCount > 0)
+        {
+            subtitle = string.Create(CultureInfo.InvariantCulture, $"+{frame.ExtraQueueCount} more");
+        }
+        else if (showGcdIndicator)
+        {
+            subtitle = snapshot.IsActivelyCasting
+                ? "Casting..."
+                : string.Create(CultureInfo.InvariantCulture, $"GCD {snapshot.GlobalCooldownRemainingSeconds:0.0}s");
+        }
+        else if (frame.IsAmbientHealthy)
+        {
+            subtitle = "Next refresh";
+        }
+        else
+        {
+            subtitle = frame.SecondaryLine;
+        }
+
+        string rightBtnLabel = seqActive
+            ? "Stop"
+            : (snapshot.PreFightArmed
+                ? string.Create(CultureInfo.InvariantCulture, $"Prep {snapshot.PreFightRemainingSeconds:0.0}s")
+                : "Prep");
+        string rightBtnTemplate = seqActive
+            ? "Stop"
+            : (snapshot.PreFightArmed ? "Prep 999.9s" : "Prep");
+
+        float infoColW = Math.Clamp(fontSize * 10.2f, 134f, 196f);
+        float prepW = MeasureTextSize(font, fontSize * 0.85f, rightBtnTemplate).X + 12f;
+        float widgetWidth = accentBarWidth + padX + ringDiameter + gap + infoColW + gap + prepW + padX;
+        widgetWidth = Math.Clamp(widgetWidth, 240f, Math.Min(540f, vpSize.X - 16f));
+
+        var (winX, winY) = HudPresentation.ComputeWindowPosition(
+            (int)Math.Round(vpPos.X),
+            (int)Math.Round(vpPos.Y),
+            (int)Math.Round(vpSize.X),
+            (int)Math.Round(vpSize.Y),
+            (int)Math.Round(widgetWidth),
+            (int)Math.Round(widgetHeight),
+            normX,
+            normY);
+
+        Vector2 topLeft = new(winX, winY);
+        Vector2 size = new(widgetWidth, widgetHeight);
+
+        ImGui.SetNextWindowPos(topLeft, ImGuiCond.Always);
+        ImGui.SetNextWindowSize(size, ImGuiCond.Always);
+
+        ImGuiWindowFlags flags = ImGuiWindowFlags.NoDecoration
+            | ImGuiWindowFlags.NoMove
+            | ImGuiWindowFlags.NoSavedSettings
+            | ImGuiWindowFlags.NoFocusOnAppearing
+            | ImGuiWindowFlags.NoNav
+            | ImGuiWindowFlags.NoBackground
+            | ImGuiWindowFlags.NoScrollbar
+            | ImGuiWindowFlags.NoScrollWithMouse;
+
+        bool opened = ImGui.Begin("##BuffBot_MicroHud_Radial", flags);
+        try
+        {
+            if (!opened)
+                return;
+
+            var dl = ImGui.GetWindowDrawList();
+            Vector2 p0 = ImGui.GetWindowPos();
+            Vector2 p1 = p0 + size;
+            float rounding = 8f;
+
+            // Glass background + subtle 3px left accent bar + border
+            dl.AddRectFilled(p0, p1, ArgbToImU32(frame.BackgroundColorArgb), rounding);
+            dl.AddRectFilled(
+                new Vector2(p0.X, p0.Y + 3f),
+                new Vector2(p0.X + accentBarWidth, p1.Y - 3f),
+                ArgbToImU32(frame.AccentColorArgb),
+                2f);
+
+            float borderThickness = frame.ShouldPulseBorder ? 1.8f : (editing ? 1.6f : 1.0f);
+            uint borderCol = editing
+                ? ArgbToImU32(_palette.PrimaryArgb)
+                : ArgbToImU32(frame.BorderColorArgb);
+            dl.AddRect(p0, p1, borderCol, rounding, borderThickness, ImDrawFlags.None);
+
+            // Radial progress ring
+            float ringRadius = (ringDiameter * 0.5f) - 2f;
+            Vector2 ringCenter = new(p0.X + accentBarWidth + padX + (ringDiameter * 0.5f), p0.Y + (widgetHeight * 0.5f));
+            uint discCol = ArgbToImU32(WithAlpha(_palette.SurfaceBaseArgb, Math.Clamp(frame.OpacityByte, 75, 215)));
+            uint trackCol = ArgbToImU32(WithAlpha(_palette.OutlineArgb, Math.Clamp(frame.OpacityByte / 2, 48, 130)));
+            int arcAlpha = frame.IsAmbientHealthy ? Math.Clamp(frame.OpacityByte + 40, 120, 215) : 245;
+            uint arcCol = ArgbToImU32(WithAlpha(frame.AccentColorArgb, arcAlpha));
+
+            dl.AddCircleFilled(ringCenter, ringRadius, discCol, 36);
+            dl.AddCircle(ringCenter, ringRadius, trackCol, 36, 3.0f);
+
+            if (frame.ProgressFraction is double frac && double.IsFinite(frac) && frac > 0.001)
+            {
+                float clampedFrac = (float)Math.Clamp(frac, 0.0, 1.0);
+                float startAngle = -MathF.PI * 0.5f;
+                float endAngle = startAngle + (MathF.PI * 2f * clampedFrac);
+                dl.PathClear();
+                dl.PathArcTo(ringCenter, ringRadius, startAngle, endAngle, 36);
+                dl.PathStroke(arcCol, 3.0f, ImDrawFlags.None);
+            }
+            else if (!frame.IsAmbientHealthy)
+            {
+                dl.AddCircle(ringCenter, ringRadius, arcCol, 36, 2.8f);
+            }
+
+            // Centered tabular countdown inside the radial ring
+            float timerFontSize = Math.Clamp(fontSize * 0.84f, 10f, 20f);
+            Vector2 timerSize = MeasureTextSize(font, timerFontSize, timerText);
+            Vector2 timerPos = new(ringCenter.X - (timerSize.X * 0.5f), ringCenter.Y - (timerSize.Y * 0.5f));
+            dl.PushClipRect(
+                new Vector2(ringCenter.X - ringRadius + 2f, ringCenter.Y - ringRadius + 2f),
+                new Vector2(ringCenter.X + ringRadius - 2f, ringCenter.Y + ringRadius - 2f),
+                true);
+            try
+            {
+                dl.AddText(font, timerFontSize, timerPos, ArgbToImU32(frame.AccentColorArgb), timerText);
+            }
+            finally
+            {
+                dl.PopClipRect();
+            }
+
+            // Clipped buff name + subtle subtitle right beside the ring
+            float infoX = p0.X + accentBarWidth + padX + ringDiameter + gap;
+            float subFontSize = Math.Clamp(fontSize * 0.82f, 9f, 20f);
+            float blockHeight = fontSize + 3f + subFontSize;
+            float titleY = p0.Y + Math.Max(4f, (widgetHeight - blockHeight) * 0.5f);
+            float subY = titleY + fontSize + 3f;
+
+            dl.PushClipRect(new Vector2(infoX, p0.Y + 2f), new Vector2(infoX + infoColW, p1.Y - 2f), true);
+            try
+            {
+                dl.AddText(font, fontSize, new Vector2(infoX, titleY), ArgbToImU32(frame.PrimaryTextColorArgb), title);
+                if (!string.IsNullOrEmpty(subtitle))
+                {
+                    dl.AddText(font, subFontSize, new Vector2(infoX, subY), ArgbToImU32(frame.MutedTextColorArgb), subtitle);
+                }
+            }
+            finally
+            {
+                dl.PopClipRect();
+            }
+
+            // Compact [Prep] or [Stop] button on the right
+            float prepX = infoX + infoColW + gap;
+            float prepBtnH = Math.Max(20f, fontSize + 8f);
+            float prepBtnY = p0.Y + (widgetHeight - prepBtnH) * 0.5f;
+            Vector2 prepMin = new(prepX, prepBtnY);
+            Vector2 prepMax = new(Math.Min(p1.X - padX, prepX + prepW), prepBtnY + prepBtnH);
+
+            bool prepHovered = IsMouseInRect(prepMin, prepMax);
+            uint prepBg = seqActive
+                ? ArgbToImU32(WithAlpha(_palette.EssentialAccentArgb, prepHovered ? 245 : 210))
+                : (snapshot.PreFightArmed
+                    ? ArgbToImU32(WithAlpha(_palette.PreFightAccentArgb, prepHovered ? 235 : 195))
+                    : ArgbToImU32(WithAlpha(_palette.SurfaceControlArgb, prepHovered ? 235 : 185)));
+            uint prepTextCol = (seqActive || snapshot.PreFightArmed)
+                ? ArgbToImU32(_palette.SurfaceBaseArgb)
+                : ArgbToImU32(_palette.TextPrimaryArgb);
+
+            dl.AddRectFilled(prepMin, prepMax, prepBg, 4f);
+            dl.AddText(
+                font,
+                fontSize * 0.82f,
+                new Vector2(prepMin.X + 6f, prepMin.Y + (prepBtnH - fontSize * 0.82f) * 0.5f),
+                prepTextCol,
+                rightBtnLabel);
+
+            HandleHudInteraction(
+                p0,
+                p1,
+                prepMin,
+                prepMax,
+                vpPos,
+                vpSize,
+                size,
+                editing,
+                onMainLeftClick: () =>
+                {
+                    if (settings.SingleButtonCastAll)
+                        _ = _engine.StartOrToggleCastAll(categoryFilter: null, respectUnifiedScopeSettings: true);
+                    else
+                        _ = _engine.CastNextBuff(categoryFilter: null);
+                },
+                onMainRightClick: () => _ = _engine.SnoozePrimaryBuff(),
+                onPrepClick: () =>
+                {
+                    if (seqActive)
+                        _ = _engine.CancelCastAll("Cancelled from Micro-HUD");
+                    else
+                        _engine.TogglePreFight();
+                },
                 tooltipText: BuildPillTooltip(frame, snapshot, settings, editing));
         }
         finally
@@ -382,10 +708,14 @@ internal sealed class Dh5BuffBotUi : IDisposable
         float padX = 8f;
         float slotW = (float)TabularMetrics.FixedCountdownSlotWidthPx(digitWidth, punctWidth);
 
-        string prepLabel = snapshot.PreFightArmed
-            ? string.Create(CultureInfo.InvariantCulture, $"Prep {snapshot.PreFightRemainingSeconds:0.0}s")
-            : "Prep";
-        float prepW = MeasureTextSize(font, fontSize * 0.85f, snapshot.PreFightArmed ? "Prep 999.9s" : "Prep").X + 12f;
+        bool seqActive = snapshot.CastSequence is { Active: true };
+        string prepLabel = seqActive
+            ? "Stop"
+            : (snapshot.PreFightArmed
+                ? string.Create(CultureInfo.InvariantCulture, $"Prep {snapshot.PreFightRemainingSeconds:0.0}s")
+                : "Prep");
+        string prepTemplate = seqActive ? "Stop" : (snapshot.PreFightArmed ? "Prep 999.9s" : "Prep");
+        float prepW = MeasureTextSize(font, fontSize * 0.85f, prepTemplate).X + 12f;
 
         var chipWidths = new float[frame.Chips.Length];
         float totalW = 0f;
@@ -484,10 +814,12 @@ internal sealed class Dh5BuffBotUi : IDisposable
             Vector2 prepMin = new(x, p0.Y + 2f);
             Vector2 prepMax = new(Math.Min(p1.X, x + prepW), p0.Y + chipHeight - 2f);
             bool prepHovered = IsMouseInRect(prepMin, prepMax);
-            uint prepBg = snapshot.PreFightArmed
-                ? ArgbToImU32(WithAlpha(_palette.PreFightAccentArgb, prepHovered ? 235 : 195))
-                : ArgbToImU32(WithAlpha(_palette.SurfaceControlArgb, prepHovered ? 235 : 185));
-            uint prepTextCol = snapshot.PreFightArmed
+            uint prepBg = seqActive
+                ? ArgbToImU32(WithAlpha(_palette.EssentialAccentArgb, prepHovered ? 245 : 210))
+                : (snapshot.PreFightArmed
+                    ? ArgbToImU32(WithAlpha(_palette.PreFightAccentArgb, prepHovered ? 235 : 195))
+                    : ArgbToImU32(WithAlpha(_palette.SurfaceControlArgb, prepHovered ? 235 : 185)));
+            uint prepTextCol = (seqActive || snapshot.PreFightArmed)
                 ? ArgbToImU32(_palette.SurfaceBaseArgb)
                 : ArgbToImU32(_palette.TextPrimaryArgb);
             dl.AddRectFilled(prepMin, prepMax, prepBg, 4f);
@@ -506,6 +838,8 @@ internal sealed class Dh5BuffBotUi : IDisposable
                 {
                     if (!string.IsNullOrEmpty(clickedLeftBuffId))
                         _ = _engine.CastBuffById(clickedLeftBuffId);
+                    else if (settings.SingleButtonCastAll)
+                        _ = _engine.StartOrToggleCastAll(categoryFilter: null, respectUnifiedScopeSettings: true);
                     else
                         _ = _engine.CastNextBuff(categoryFilter: null);
                 },
@@ -516,7 +850,13 @@ internal sealed class Dh5BuffBotUi : IDisposable
                     else
                         _ = _engine.SnoozePrimaryBuff();
                 },
-                onPrepClick: () => _engine.TogglePreFight(),
+                onPrepClick: () =>
+                {
+                    if (seqActive)
+                        _ = _engine.CancelCastAll("Cancelled from Micro-HUD");
+                    else
+                        _engine.TogglePreFight();
+                },
                 tooltipText: BuildPillTooltip(frame, snapshot, settings, editing));
         }
         finally
@@ -604,9 +944,10 @@ internal sealed class Dh5BuffBotUi : IDisposable
             return "Drag to reposition Micro-HUD (saves on release).";
 
         string hint = string.IsNullOrEmpty(frame.HotkeyHint) ? "Left-click" : $"{frame.HotkeyHint} / Left-click";
+        string clickAction = settings.SingleButtonCastAll ? "Cast all (toggle)" : "Cast next";
         return string.Create(
             CultureInfo.InvariantCulture,
-            $"{frame.PrimaryTitle}\n{frame.SecondaryLine}\n{hint}: Cast next | Right-click: Snooze {settings.SnoozeSeconds:0.0}s | Alt+Drag: Move");
+            $"{frame.PrimaryTitle}\n{frame.SecondaryLine}\n{hint}: {clickAction} | Right-click: Snooze {settings.SnoozeSeconds:0.0}s | Alt+Drag: Move");
     }
 
     // =========================================================================
@@ -709,6 +1050,35 @@ internal sealed class Dh5BuffBotUi : IDisposable
             _ = _engine.CastNextBuff(categoryFilter: null);
         }
         ImGui.SameLine(0f, 8f);
+        if (ImGui.Button("Cast All"))
+        {
+            _ = _engine.StartOrToggleCastAll(categoryFilter: null);
+        }
+        ImGui.SameLine(0f, 6f);
+        if (ImGui.Button("Cast All Core"))
+        {
+            _ = _engine.StartOrToggleCastAll(BuffCategory.Essential);
+        }
+        ImGui.SameLine(0f, 6f);
+        if (ImGui.Button("Cast All Secondary"))
+        {
+            _ = _engine.StartOrToggleCastAll(BuffCategory.Optional);
+        }
+        ImGui.SameLine(0f, 6f);
+        if (ImGui.Button("Cast All Pre-Fight"))
+        {
+            _ = _engine.StartOrToggleCastAll(BuffCategory.PreFight);
+        }
+
+        if (snapshot.CastSequence is { Active: true } seq)
+        {
+            ImGui.SameLine(0f, 8f);
+            if (ImGui.Button("Stop"))
+                _ = _engine.CancelCastAll("Stopped from UI");
+            ImGui.SameLine(0f, 8f);
+            ImGui.TextColored(ArgbToVec4(_palette.PrimaryArgb), seq.StatusText);
+        }
+
         if (snapshot.PreFightArmed)
         {
             if (ImGui.Button(string.Create(CultureInfo.InvariantCulture, $"Cancel Pre-Fight ({snapshot.PreFightRemainingSeconds:0.0}s)")))
@@ -723,6 +1093,15 @@ internal sealed class Dh5BuffBotUi : IDisposable
         if (ImGui.Button("Clear Snoozes"))
         {
             _engine.ClearAllSnoozes();
+        }
+        ImGui.SameLine(0f, 12f);
+        if (snapshot.CharacterHasExtend)
+        {
+            ImGui.TextColored(ArgbToVec4(_palette.ActiveAccentArgb), "Extend Feat: Detected");
+        }
+        else
+        {
+            ImGui.TextColored(ArgbToVec4(_palette.TextMutedArgb), "Extend Feat: Not Trained");
         }
 
         ImGui.Spacing();
@@ -743,9 +1122,9 @@ internal sealed class Dh5BuffBotUi : IDisposable
                 }
                 else
                 {
-                    RenderCategoryGroup(BuffCategory.Essential, settings.Buffs, statusById);
-                    RenderCategoryGroup(BuffCategory.PreFight, settings.Buffs, statusById);
-                    RenderCategoryGroup(BuffCategory.Optional, settings.Buffs, statusById);
+                    RenderCategoryGroup(BuffCategory.Essential, settings.Buffs, statusById, snapshot.CharacterHasExtend);
+                    RenderCategoryGroup(BuffCategory.PreFight, settings.Buffs, statusById, snapshot.CharacterHasExtend);
+                    RenderCategoryGroup(BuffCategory.Optional, settings.Buffs, statusById, snapshot.CharacterHasExtend);
                 }
             }
         }
@@ -758,7 +1137,8 @@ internal sealed class Dh5BuffBotUi : IDisposable
     private void RenderCategoryGroup(
         BuffCategory category,
         BuffDefinition[] allBuffs,
-        Dictionary<string, BuffRuntimeStatus> statusById)
+        Dictionary<string, BuffRuntimeStatus> statusById,
+        bool characterHasExtend)
     {
         var group = new List<BuffDefinition>();
         for (int i = 0; i < allBuffs.Length; i++)
@@ -813,6 +1193,68 @@ internal sealed class Dh5BuffBotUi : IDisposable
                 }
 
                 ImGui.SameLine(0f, 6f);
+                bool? supportsExtend = _engine.GetBuffSupportsExtend(def.Id);
+                bool extendDisabled;
+                string extendTooltip;
+                if (!characterHasExtend)
+                {
+                    extendDisabled = true;
+                    extendTooltip = "Requires the Extend Spell feat on this character.";
+                }
+                else if (!def.IsHotbar)
+                {
+                    extendDisabled = true;
+                    extendTooltip = "Bind this buff to a Hotbar/Slot to override Extend per-buff.";
+                }
+                else if (supportsExtend == false && def.ExtendMode == BuffExtendMode.Standard)
+                {
+                    extendDisabled = true;
+                    extendTooltip = "This ability does not accept Extend Spell.";
+                }
+                else
+                {
+                    extendDisabled = false;
+                    extendTooltip = "Per-buff Extend Spell override (Std = global toggle, On = Always On, Off = Always Off).";
+                }
+
+                int extendIdx = Math.Clamp((int)def.ExtendMode, 0, ExtendShortLabels.Length - 1);
+                ImGui.BeginDisabled(extendDisabled);
+                try
+                {
+                    ImGui.PushItemWidth(58f);
+                    try
+                    {
+                        if (ImGui.Combo("##ext", ref extendIdx, ExtendShortLabels, ExtendShortLabels.Length))
+                            _ = _engine.SetBuffExtendMode(def.Id, (BuffExtendMode)extendIdx);
+                    }
+                    finally
+                    {
+                        ImGui.PopItemWidth();
+                    }
+                }
+                finally
+                {
+                    ImGui.EndDisabled();
+                }
+                if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                    ImGui.SetTooltip(extendTooltip);
+
+                ImGui.SameLine(0f, 6f);
+                float animOverride = (float)def.CastAnimationOverrideSeconds;
+                ImGui.PushItemWidth(62f);
+                try
+                {
+                    if (ImGui.DragFloat("##anim", ref animOverride, 0.05f, 0.0f, 6.0f, animOverride <= 0.001f ? "Auto" : "%.2fs"))
+                        _engine.SetBuffCastAnimationOverride(def.Id, Math.Round(animOverride, 2));
+                }
+                finally
+                {
+                    ImGui.PopItemWidth();
+                }
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Per-buff cast animation override in seconds (0 / Auto = use global Cast Animation Delay).");
+
+                ImGui.SameLine(0f, 6f);
                 if (ImGui.SmallButton("^"))
                     _engine.MoveBuff(def.Id, -1);
 
@@ -853,7 +1295,7 @@ internal sealed class Dh5BuffBotUi : IDisposable
         {
             string label = status.IsPermanent
                 ? "[PERM]"
-                : string.Create(CultureInfo.InvariantCulture, $"[ACTIVE {TabularMetrics.FormatRemainingCompact(status.RemainingSeconds, false)}]");
+                : string.Create(CultureInfo.InvariantCulture, $"[ACTIVE {TabularMetrics.FormatRemainingCompact(status.RemainingSeconds, false, status.IsPaused)}]");
             return (label, ArgbToVec4(_palette.ActiveAccentArgb));
         }
 
@@ -867,7 +1309,7 @@ internal sealed class Dh5BuffBotUi : IDisposable
             return ("[LOW SP]", ArgbToVec4(_palette.PreFightAccentArgb));
 
         if (status.State == BuffStateKind.Expiring)
-            return (string.Create(CultureInfo.InvariantCulture, $"[EXPIRING {TabularMetrics.FormatRemainingCompact(status.RemainingSeconds, false)}]"), ArgbToVec4(_palette.EssentialAccentArgb));
+            return (string.Create(CultureInfo.InvariantCulture, $"[EXPIRING {TabularMetrics.FormatRemainingCompact(status.RemainingSeconds, false, status.IsPaused)}]"), ArgbToVec4(_palette.EssentialAccentArgb));
 
         if (status.State == BuffStateKind.Suppressed)
             return ("[PAUSED]", ArgbToVec4(_palette.TextMutedArgb));
@@ -1316,6 +1758,94 @@ internal sealed class Dh5BuffBotUi : IDisposable
         finally { ImGui.PopItemWidth(); }
 
         ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.TextColored(ArgbToVec4(_palette.PrimaryArgb), "Global Cooldown & Cast Pacing (Cast All)");
+
+        bool singleButtonCastAll = next.SingleButtonCastAll;
+        if (ImGui.Checkbox("Single-button casts full queue one after another", ref singleButtonCastAll))
+        {
+            next.SingleButtonCastAll = singleButtonCastAll;
+            dirty = true;
+        }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Default ON: one press of Ctrl+Shift+B (or 1 Micro-HUD click) casts all missing/expiring buffs sequentially at human speed; press again to stop.\nUncheck for 1 buff per tap (dedicated Cast All hotkeys/buttons still cast sequentially).");
+
+        float castAnimDelay = (float)next.CastAnimationDelaySeconds;
+        ImGui.PushItemWidth(240f);
+        try
+        {
+            if (ImGui.SliderFloat("Cast Animation Delay (s)", ref castAnimDelay, 0.0f, 4.0f, "%.2f s"))
+            {
+                next.CastAnimationDelaySeconds = Math.Round(castAnimDelay, 2);
+                dirty = true;
+            }
+        }
+        finally { ImGui.PopItemWidth(); }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Pacing delay after each confirmed cast before the next buff fires.\nRecommended: ~0.65s with Quicken, ~1.25s standard casting, ~1.80s for scrolls/clickies.");
+
+        float gcdFloor = (float)next.GlobalCooldownFloorSeconds;
+        ImGui.PushItemWidth(240f);
+        try
+        {
+            if (ImGui.SliderFloat("Global Cooldown Floor (s)", ref gcdFloor, 0.0f, 3.0f, "%.2f s"))
+            {
+                next.GlobalCooldownFloorSeconds = Math.Round(gcdFloor, 2);
+                dirty = true;
+            }
+        }
+        finally { ImGui.PopItemWidth(); }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Minimum local GCD floor combined with DDO's live server Spell/Action GCD timers.");
+
+        float retryInterval = (float)next.CastRetryIntervalSeconds;
+        ImGui.PushItemWidth(240f);
+        try
+        {
+            if (ImGui.SliderFloat("Cast Retry Interval (s)", ref retryInterval, 0.25f, 2.0f, "%.2f s"))
+            {
+                next.CastRetryIntervalSeconds = Math.Round(retryInterval, 2);
+                dirty = true;
+            }
+        }
+        finally { ImGui.PopItemWidth(); }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("How often Cast All retries the current buff until DH confirms it was actually clicked/accepted.");
+
+        int maxRetries = next.MaxRetriesPerBuff;
+        ImGui.PushItemWidth(240f);
+        try
+        {
+            if (ImGui.SliderInt("Max Retries Per Buff", ref maxRetries, 2, 30))
+            {
+                next.MaxRetriesPerBuff = maxRetries;
+                dirty = true;
+            }
+        }
+        finally { ImGui.PopItemWidth(); }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Maximum attempts before Cast All skips an unresponsive buff (default 10 = 5.0s at 0.5s retries).");
+
+        bool respectGcdSingle = next.RespectGlobalCooldownOnSingleCast;
+        if (ImGui.Checkbox("Respect GCD on Single Cast", ref respectGcdSingle))
+        {
+            next.RespectGlobalCooldownOnSingleCast = respectGcdSingle;
+            dirty = true;
+        }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("When enabled, single-tap Cast Next waits instead of firing while DDO's GCD or casting animation is active.");
+
+        ImGui.SameLine(0f, 18f);
+        bool stopOnUserAction = next.StopCastAllOnUserAction;
+        if (ImGui.Checkbox("Stop Cast All on User Action", ref stopOnUserAction))
+        {
+            next.StopCastAllOnUserAction = stopOnUserAction;
+            dirty = true;
+        }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Immediately hard-stop Cast All when you move, attack, click another hotbar slot, or press a key.");
+
+        ImGui.Spacing();
         bool suppressTown = next.SuppressInTown;
         if (ImGui.Checkbox("Suppress In Town", ref suppressTown)) { next.SuppressInTown = suppressTown; dirty = true; }
         ImGui.SameLine(0f, 18f);
@@ -1349,7 +1879,7 @@ internal sealed class Dh5BuffBotUi : IDisposable
     {
         ImGui.TextColored(
             ArgbToVec4(_palette.TextMutedArgb),
-            "100% manual player-triggered: 1 hotkey press = 1 self-buff cast. Press Esc to cancel or Backspace to unbind.");
+            "By default, primary hotkeys cast the full queue sequentially one after another (press again or move/press any key to stop). Disable Single-Button Cast All in Micro-HUD & Behavior for 1-buff-per-tap. Press Esc to cancel or Backspace to unbind.");
         if (!string.IsNullOrEmpty(_hotkeyFeedback))
             ImGui.TextColored(ArgbToVec4(_palette.PrimaryArgb), _hotkeyFeedback);
 
@@ -1363,20 +1893,35 @@ internal sealed class Dh5BuffBotUi : IDisposable
         RenderHotkeyRow(5, "Toggle Buff Bot ON/OFF", settings.TogglePluginHotkey, settings, (s, b) => s.TogglePluginHotkey = b);
 
         ImGui.Spacing();
+        ImGui.TextColored(ArgbToVec4(_palette.PrimaryArgb), "Paced Cast All / Cast Category Hotkeys");
+        RenderHotkeyRow(6, "Cast All (Unified Queue)", settings.CastAllHotkey, settings, (s, b) => s.CastAllHotkey = b);
+        RenderHotkeyRow(7, "Cast All Core (Essential)", settings.CastAllEssentialHotkey, settings, (s, b) => s.CastAllEssentialHotkey = b);
+        RenderHotkeyRow(8, "Cast All Secondary (Optional)", settings.CastAllOptionalHotkey, settings, (s, b) => s.CastAllOptionalHotkey = b);
+        RenderHotkeyRow(9, "Cast All Pre-Fight (Arms Window)", settings.CastAllPreFightHotkey, settings, (s, b) => s.CastAllPreFightHotkey = b);
+        RenderHotkeyRow(10, "Cancel Active Cast All", settings.CancelCastAllHotkey, settings, (s, b) => s.CancelCastAllHotkey = b);
+
+        ImGui.Spacing();
         ImGui.Separator();
         ImGui.Spacing();
 
         ImGui.TextColored(ArgbToVec4(_palette.PrimaryArgb), "In-Game Chat Commands (/bb or /buffbot)");
-        ImGui.BulletText("/bb status           — Show active/missing buff counts and theme");
-        ImGui.BulletText("/bb cast             — Cast the #1 ready buff in your queue");
-        ImGui.BulletText("/bb core             — Cast the #1 ready Core (Always On) buff");
-        ImGui.BulletText("/bb opt              — Cast the #1 ready Secondary buff");
-        ImGui.BulletText("/bb prep [off|cast]  — Arm Pre-Fight window, cancel it, or cast a Pre-Fight buff");
-        ImGui.BulletText("/bb snooze [clear]   — Snooze the primary queued buff (or clear all snoozes)");
-        ImGui.BulletText("/bb town             — Toggle Suppress In Town");
-        ImGui.BulletText("/bb hud [pill|strip|reset] — Toggle HUD or switch CompactPill / ChipStrip");
+        ImGui.BulletText("/bb status                   — Show active/missing buff counts and theme");
+        ImGui.BulletText("/bb cast                     — Cast the #1 ready buff in your queue");
+        ImGui.BulletText("/bb castall [core|opt|prep]  — Start/toggle paced Cast All (unified or by category)");
+        ImGui.BulletText("/bb single [on|off]          — Toggle single-button sequential Cast All mode (default ON)");
+        ImGui.BulletText("/bb stop                     — Stop an active Cast All sequence immediately");
+        ImGui.BulletText("/bb extend <buff|index> <on|off|std> — Set per-buff Extend metamagic (requires Extend feat)");
+        ImGui.BulletText("/bb retry <0.25-2.0>         — Set Cast All retry interval (seconds)");
+        ImGui.BulletText("/bb delay <0.0-4.0>          — Set global Cast Animation Delay (seconds)");
+        ImGui.BulletText("/bb gcd <0.0-3.0>            — Set Global Cooldown Floor (seconds)");
+        ImGui.BulletText("/bb core                     — Cast the #1 ready Core (Always On) buff");
+        ImGui.BulletText("/bb opt                      — Cast the #1 ready Secondary buff");
+        ImGui.BulletText("/bb prep [off|cast]          — Arm Pre-Fight window, cancel it, or cast a Pre-Fight buff");
+        ImGui.BulletText("/bb snooze [clear]           — Snooze the primary queued buff (or clear all snoozes)");
+        ImGui.BulletText("/bb town [on|off]           — Toggle or set Suppress In Town");
+        ImGui.BulletText("/bb hud [on|off|pill|strip|radial|autohide [on|off]|reset] — Control Micro-HUD");
         ImGui.BulletText("/bb theme <eberron|cannith|feywild> — Switch DDO x M3 theme");
-        ImGui.BulletText("/bb help             — Print command summary in chat");
+        ImGui.BulletText("/bb help                     — Print command summary in chat");
     }
 
     private void RenderHotkeyRow(

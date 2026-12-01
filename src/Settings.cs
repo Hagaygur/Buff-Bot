@@ -21,13 +21,17 @@ public sealed class Settings
     public const double DefaultPendingCastGraceSeconds = 2.2;
     public const double DefaultPreFightWindowSeconds = 30.0;
     public const double DefaultSnoozeSeconds = 60.0;
+    public const double DefaultGlobalCooldownFloorSeconds = 1.0;
+    public const double DefaultCastAnimationDelaySeconds = 1.25;
+    public const double DefaultCastRetryIntervalSeconds = 0.5;
+    public const int DefaultMaxRetriesPerBuff = 10;
 
     public static readonly HotkeyBinding DefaultCastNextUnifiedHotkey = new(0x42, true, true, false); // Ctrl+Shift+B
 
     public bool PluginEnabled { get; set; } = true;
     public bool HudEnabled { get; set; } = true;
     public HudDisplayStyle HudStyle { get; set; } = HudDisplayStyle.CompactPill;
-    public bool AutoHideWhenAllActive { get; set; } = true;
+    public bool AutoHideWhenAllActive { get; set; } = false;
     public double HudX { get; set; } = DefaultHudX;
     public double HudY { get; set; } = DefaultHudY;
     public int HudOpacity { get; set; } = DefaultHudOpacity;
@@ -54,6 +58,19 @@ public sealed class Settings
     public HotkeyBinding CastNextPreFightHotkey { get; set; } = HotkeyBinding.Empty;
     public HotkeyBinding SnoozeCurrentHotkey { get; set; } = HotkeyBinding.Empty;
     public HotkeyBinding TogglePluginHotkey { get; set; } = HotkeyBinding.Empty;
+
+    public double GlobalCooldownFloorSeconds { get; set; } = DefaultGlobalCooldownFloorSeconds;
+    public double CastAnimationDelaySeconds { get; set; } = DefaultCastAnimationDelaySeconds;
+    public double CastRetryIntervalSeconds { get; set; } = DefaultCastRetryIntervalSeconds;
+    public int MaxRetriesPerBuff { get; set; } = DefaultMaxRetriesPerBuff;
+    public bool RespectGlobalCooldownOnSingleCast { get; set; } = true;
+    public bool StopCastAllOnUserAction { get; set; } = true;
+    public bool SingleButtonCastAll { get; set; } = true;
+    public HotkeyBinding CastAllHotkey { get; set; } = HotkeyBinding.Empty;
+    public HotkeyBinding CastAllEssentialHotkey { get; set; } = HotkeyBinding.Empty;
+    public HotkeyBinding CastAllOptionalHotkey { get; set; } = HotkeyBinding.Empty;
+    public HotkeyBinding CastAllPreFightHotkey { get; set; } = HotkeyBinding.Empty;
+    public HotkeyBinding CancelCastAllHotkey { get; set; } = HotkeyBinding.Empty;
 
     public BuffDefinition[] Buffs { get; set; } = Array.Empty<BuffDefinition>();
 
@@ -90,6 +107,18 @@ public sealed class Settings
             CastNextPreFightHotkey = NormalizeHotkey(CastNextPreFightHotkey),
             SnoozeCurrentHotkey = NormalizeHotkey(SnoozeCurrentHotkey),
             TogglePluginHotkey = NormalizeHotkey(TogglePluginHotkey),
+            GlobalCooldownFloorSeconds = GlobalCooldownFloorSeconds,
+            CastAnimationDelaySeconds = CastAnimationDelaySeconds,
+            CastRetryIntervalSeconds = CastRetryIntervalSeconds,
+            MaxRetriesPerBuff = MaxRetriesPerBuff,
+            RespectGlobalCooldownOnSingleCast = RespectGlobalCooldownOnSingleCast,
+            StopCastAllOnUserAction = StopCastAllOnUserAction,
+            SingleButtonCastAll = SingleButtonCastAll,
+            CastAllHotkey = NormalizeHotkey(CastAllHotkey),
+            CastAllEssentialHotkey = NormalizeHotkey(CastAllEssentialHotkey),
+            CastAllOptionalHotkey = NormalizeHotkey(CastAllOptionalHotkey),
+            CastAllPreFightHotkey = NormalizeHotkey(CastAllPreFightHotkey),
+            CancelCastAllHotkey = NormalizeHotkey(CancelCastAllHotkey),
             Buffs = CloneBuffs(Buffs)
         };
         copy.Validate();
@@ -121,6 +150,16 @@ public sealed class Settings
         SnoozeSeconds = double.IsFinite(SnoozeSeconds)
             ? Math.Clamp(Math.Round(SnoozeSeconds, 2), 5.0, 600.0)
             : DefaultSnoozeSeconds;
+        GlobalCooldownFloorSeconds = double.IsFinite(GlobalCooldownFloorSeconds)
+            ? Math.Clamp(Math.Round(GlobalCooldownFloorSeconds, 2), 0.0, 3.0)
+            : DefaultGlobalCooldownFloorSeconds;
+        CastAnimationDelaySeconds = double.IsFinite(CastAnimationDelaySeconds)
+            ? Math.Clamp(Math.Round(CastAnimationDelaySeconds, 2), 0.0, 4.0)
+            : DefaultCastAnimationDelaySeconds;
+        CastRetryIntervalSeconds = double.IsFinite(CastRetryIntervalSeconds)
+            ? Math.Clamp(Math.Round(CastRetryIntervalSeconds, 2), 0.25, 2.0)
+            : DefaultCastRetryIntervalSeconds;
+        MaxRetriesPerBuff = Math.Clamp(MaxRetriesPerBuff, 2, 30);
 
         CastNextUnifiedHotkey = NormalizeHotkey(CastNextUnifiedHotkey);
         CastNextEssentialHotkey = NormalizeHotkey(CastNextEssentialHotkey);
@@ -128,6 +167,11 @@ public sealed class Settings
         CastNextPreFightHotkey = NormalizeHotkey(CastNextPreFightHotkey);
         SnoozeCurrentHotkey = NormalizeHotkey(SnoozeCurrentHotkey);
         TogglePluginHotkey = NormalizeHotkey(TogglePluginHotkey);
+        CastAllHotkey = NormalizeHotkey(CastAllHotkey);
+        CastAllEssentialHotkey = NormalizeHotkey(CastAllEssentialHotkey);
+        CastAllOptionalHotkey = NormalizeHotkey(CastAllOptionalHotkey);
+        CastAllPreFightHotkey = NormalizeHotkey(CastAllPreFightHotkey);
+        CancelCastAllHotkey = NormalizeHotkey(CancelCastAllHotkey);
 
         Buffs = NormalizeBuffs(Buffs);
     }

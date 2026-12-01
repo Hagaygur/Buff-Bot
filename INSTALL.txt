@@ -1,4 +1,4 @@
-BUFF BOT (VoK.BuffBot)
+BUFF BOT (VoK.BuffBot) — v1.1.0
 
 INSTALL THE ARCHIVE MATCHING YOUR DUNGEON HELPER VERSION.
 NEVER install BuffBot-X.Y.Z-source.zip into Dungeon Helper.
@@ -15,22 +15,48 @@ Close DDO and DH, extract the ZIP, and copy the contents of plugins\BuffBot
 into %APPDATA%\Dungeon Helper\plugins\BuffBot\ while keeping settings/logs.
 
 === DUNGEON HELPER 5 BETA (5.3.0.0, x64, DirectX 10/11) ===
+Get Dungeon Helper 5 Beta at: https://beta.dungeonhelper.com
 Install BuffBot-X.Y.Z-dh5-plugin.zip directly.
 1. Close DDO. Open Dungeon Helper 5 Beta Plugins -> Install from zip.
 2. Select BuffBot-X.Y.Z-dh5-plugin.zip.
 3. Launch DDO in DX10 or DX11 (x64). Per-character settings live under:
    %LocalAppData%\DungeonHelperData\plugins\Buff Bot\
+4. Signed Auto-Updates: Buff Bot points DH 5 UpdateSource to
+   https://github.com/Hagaygur/Buff-Bot/releases/latest/download/plugin.metadata
+   paired with RSA-SHA256 detached signature plugin.metadata.sig, monotonic
+   Sequence (1.1.0 -> 1001000), and SHA-512 archive verification.
 
 QUICK START
-- Default unified recast hotkey: Ctrl+Shift+B (casts the highest-priority
-  missing or expiring ready buff, then advances after a 2.2s pending-cast grace).
+- Single-Button Sequential Buffing (default ON): press Ctrl+Shift+B (or
+  left-click the Micro-HUD pill once) to cast every missing or expiring buff
+  in your queue one after another at natural human speed while at the
+  keyboard. Press Ctrl+Shift+B again (or move/attack/click another slot/press
+  any key) to stop instantly. Run /bb single off (or uncheck in Micro-HUD &
+  Behavior) for 1-buff-per-tap mode.
+- Paced Cast All / Cast Category: retries every 0.5s until DH confirms the
+  cast started/landed (bounded by MaxRetriesPerBuff = 10), respects live DDO
+  GCD/cast animations, and hard-stops immediately on user action, town entry,
+  or death.
+- Per-Buff Extend Spell Metamagic: when your character has the Extend Spell
+  feat, set Standard / Always On / Always Off per buff in Watched Buffs or
+  via /bb extend <buff|index> <on|off|std> (DH 5 auto-syncs hotbar slots
+  preserving Quicken/other metamagics; DH 4 verifies live hotbar state).
 - Three buff categories:
   * Core (Always On)
   * Secondary (Nice to Have)
   * Pre-Fight (Combat Prep) — armed via hotkey or /bb prep
+- Calm Closest-to-Refresh Timer & RadialRing HUD:
+  * By default (AutoHideWhenAllActive = false), when all tracked buffs are
+    active, the Micro-HUD calmly dims (~62% opacity) and counts down the buff
+    closest to its early-refresh threshold, with a micro-radial arc in
+    CompactPill or a dedicated RadialRing widget (/bb hud radial).
+  * Prefer hiding completely when all buffs are active? Run /bb hud autohide on.
 - Chat commands (/bb or /buffbot):
-  /bb status | /bb cast | /bb core | /bb opt | /bb prep [off|cast] |
-  /bb snooze [clear] | /bb town | /bb hud [pill|strip|reset] |
+  /bb status | /bb cast | /bb castall [core|opt|prep] | /bb single [on|off] |
+  /bb stop | /bb extend <buff|index> <on|off|std> | /bb retry <0.25-2.0> |
+  /bb delay <0.0-4.0> | /bb gcd <0.0-3.0> | /bb core | /bb opt |
+  /bb prep [off|cast] | /bb snooze [clear] | /bb town [on|off] |
+  /bb hud [on|off|pill|strip|radial|autohide [on|off]|reset] |
   /bb theme <eberron|cannith|feywild> | /bb help
 
 LOSSLESS SCALING (DH 4)
