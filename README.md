@@ -1,4 +1,4 @@
-# Buff Bot (`VoK.BuffBot`) — `v1.1.0`
+# Buff Bot (`VoK.BuffBot`) — `v1.1.1`
 
 **Set up your buffs once. Stay buffed without babysitting your buff bar.**
 
@@ -208,14 +208,12 @@ Download the archive matching your Dungeon Helper version from **GitHub Releases
    `https://github.com/Hagaygur/Buff-Bot/releases/latest/download/plugin.metadata`
    paired with an **RSA-SHA256 detached signature (`plugin.metadata.sig`)**, a monotonic feed **`Sequence`** (`major * 1_000_000 + minor * 1_000 + patch`, e.g., `1.1.0` → `1001000`), and `SHA-512` archive verification, so Dungeon Helper 5 Beta can cryptographically verify and apply updates in-app.
 
-### DH 5 Community Entitlement Setup (Maintainers)
-To upgrade DH 5 releases from Authenticode-signed 3-file bundles to full 8-file signed Community Entitlement bundles:
-1. Request a Community Plugin Entitlement at [https://beta.dungeonhelper.com](https://beta.dungeonhelper.com) with these exact values:
-   - **`PluginId`**: `7b64d8f2-9c31-4e7a-a8b5-1f42c8903d61`
-   - **`PluginName`**: `Buff Bot`
-   - **`authorKeyFingerprint`**: `38C3897AD429A949FE9CFE9B7064C3EC8DF4B6A0E93B261C79FEF27B2DA333AB` (derived from [`ci/Buff Bot.pem`](ci/Buff%20Bot.pem))
-2. Commit the issued `Buff Bot.entitlement` and `Buff Bot.entitlement.sig` into `ci/` (both are public files; never commit private `.key` or `.pfx` files).
-3. Configure the `DH_AUTHOR_KEY_B64` repository Actions secret. `ci/sign_dh5.py` and `.github/workflows/build.yml` automatically detect the entitlement pair, verify the fingerprint, emit the 8-file signed bundle, and enforce `Dh5Smoke --require-signed`.
+### DH 5 Community Entitlement (Bundled)
+DH 5 releases ship as full 8-file signed Community Entitlement bundles out of the box (serial `DH-COMMUNITY-BUFF BOT-20261201`):
+- **`PluginId`**: `2b33003c-5e26-40b2-9097-b14c2e7c66ca`
+- **`PluginName`**: `Buff Bot`
+- **`authorKeyFingerprint`**: `38C3897AD429A949FE9CFE9B7064C3EC8DF4B6A0E93B261C79FEF27B2DA333AB` (derived from [`ci/Buff Bot.pem`](ci/Buff%20Bot.pem))
+- **`ci/Buff Bot.entitlement`** and **`ci/Buff Bot.entitlement.sig`** are bundled in `ci/` (public signed entitlement files; never commit private `.key` or `.pfx` files). With `DH_AUTHOR_KEY_B64` configured in Actions secrets, `ci/sign_dh5.py`, `ci/package.py --require-signed`, and `.github/workflows/build.yml` verify the entitlement pair, emit the 8-file signed bundle, and enforce `Dh5Smoke --require-signed`.
 
 ---
 
@@ -251,6 +249,10 @@ py -3 -m unittest discover -s ci -p "test_*.py" -v
 
 ## Release History
 
+- **`v1.1.1`** — **Official DH 5 Community Entitlement & Signed 8-File Bundle**:
+  - Bundled official Dungeon Helper 5 Community Entitlement (`DH-COMMUNITY-BUFF BOT-20261201`) and detached signature (`Buff Bot.entitlement` + `Buff Bot.entitlement.sig`) into the 8-file signed DH 5 plugin archive verified by `PluginTrustGate`.
+  - Updated `PluginId` to the official assigned GUID `2b33003c-5e26-40b2-9097-b14c2e7c66ca` across DH 4, DH 5, smoke tests, and documentation.
+  - Enforced 8-file signed DH 5 archive validation when `ci/package.py --require-signed` is enabled.
 - **`v1.1.0`** — **Calm Closest-to-Refresh Timer & `RadialRing` HUD, Single-Button Sequential Buffing (Default), Per-Buff Extend Spell Metamagic, GCD + Animation Pacing, `0.5s` Retry-Until-DH-Confirms, Instant Hard-Stop, & Signed DH 5 Update Feed**:
   - Added **Calm Closest-to-Refresh Buff Timer**, **`CompactPill` micro-radial progress arc**, and **`HudDisplayStyle.RadialRing`** (`/bb hud radial`, `/bb hud autohide [on|off]`, `AutoHideWhenAllActive` default `false`): when all buffs are healthy, the HUD dims calmly to ~62% opacity showing whichever active buff is closest to early-refresh (`Remaining - EarlyRefresh`), stepping up to full opacity + category accent when refresh is due (and staying hidden whenever `Buffs = []` or `AutoHideWhenAllActive = true`).
   - Made **Single-Button Sequential Cast-All** the default UX (`SingleButtonCastAll = true`, `/bb single [on|off]`): one press of `Ctrl+Shift+B` or one Micro-HUD click casts every missing/expiring buff in order at natural human speed while at the keyboard (with optional 1-buff-per-tap mode).

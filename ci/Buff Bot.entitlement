@@ -1,0 +1,11 @@
+{
+  "serial": "DH-COMMUNITY-BUFF BOT-20261201",
+  "pluginId": "2b33003c-5e26-40b2-9097-b14c2e7c66ca",
+  "pluginName": "Buff Bot",
+  "authorId": "auth_d4354f01",
+  "authorName": "Warned",
+  "authorKeyFingerprint": "38C3897AD429A949FE9CFE9B7064C3EC8DF4B6A0E93B261C79FEF27B2DA333AB",
+  "tier": "community",
+  "notBefore": "2026-12-01T00:00:00Z",
+  "notAfter": "2027-12-01T00:00:00Z"
+}

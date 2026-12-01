@@ -12,7 +12,7 @@ namespace VoK.BuffBot;
 
 public sealed class BuffBotPlugin : IDdoPlugin
 {
-    private static readonly Guid Id = new("7b64d8f2-9c31-4e7a-a8b5-1f42c8903d61");
+    private static readonly Guid Id = new("2b33003c-5e26-40b2-9097-b14c2e7c66ca");
 
     private Dh4BuffEngine? _engine;
     private BuffOverlayForm? _overlayForm;

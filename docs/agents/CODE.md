@@ -6,7 +6,7 @@ Quick structural index for coding agents modifying Buff Bot.
 
 - **PluginName**: `Buff Bot`
 - **AssemblyName / Namespace**: `VoK.BuffBot`
-- **PluginId**: `7b64d8f2-9c31-4e7a-a8b5-1f42c8903d61`
+- **PluginId**: `2b33003c-5e26-40b2-9097-b14c2e7c66ca`
 - **DH 4 PluginKey**: `ddo-buff-bot`
 - **Company / Author**: `Warned`
 - **Author SPKI SHA-256**: `38C3897AD429A949FE9CFE9B7064C3EC8DF4B6A0E93B261C79FEF27B2DA333AB` (`ci/Buff Bot.pem`)

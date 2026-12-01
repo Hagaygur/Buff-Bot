@@ -29,7 +29,7 @@ notes = (
     + '\n\n### Downloads\n'
     + f'- **Dungeon Helper 4 (`4.2.1.0`):** `BuffBot-{version}-dh4-plugin.zip` '
       '(install via **Settings -> Add plugin from zip file**).\n'
-    + f'- **Dungeon Helper 5 Beta (`5.3.0.0`, x64):** `BuffBot-{version}-dh5-plugin.zip` '
+    + f'- **Dungeon Helper 5 Beta (`5.3.0.0`, x64, signed):** `BuffBot-{version}-dh5-plugin.zip` '
       '(install via **Plugins -> Install from zip**).\n'
     + f'- **Source / tests (do NOT install in DH):** `BuffBot-{version}-source.zip`.\n'
 )

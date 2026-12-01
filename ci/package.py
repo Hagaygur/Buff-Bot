@@ -58,7 +58,7 @@ def validate_dh4_archive(plugin_path, version):
             raise AssertionError('DH 4 installer metadata version mismatch')
 
 
-def validate_dh5_archive(plugin_path, version):
+def validate_dh5_archive(plugin_path, version, require_signed=False):
     required = {'VoK.BuffBot.dll', 'VoK.BuffBot.deps.json', 'plugin.metadata'}
     signed_set = required | {
         f'{PLUGIN_NAME}.entitlement',
@@ -79,7 +79,7 @@ def validate_dh5_archive(plugin_path, version):
                     or name.lower().endswith(('.pdb', '.key', '.pfx'))
                     or Path(name).name.lower() == 'vok.sdk.dll'):
                 raise AssertionError(f'Forbidden or non-canonical DH 5 archive entry: {name}')
-        if f'{PLUGIN_NAME}.manifest' in names:
+        if require_signed or f'{PLUGIN_NAME}.manifest' in names:
             if set(names) != signed_set:
                 raise AssertionError(f'Signed DH 5 installer must have exact 8 root entries, got {sorted(names)}')
         elif set(names) != required:
@@ -181,7 +181,7 @@ def main():
     dh4_plugin = Path(f'dist/BuffBot-{version}-dh4-plugin.zip')
     dh5_plugin = Path(f'dist/BuffBot-{version}-dh5-plugin.zip')
     validate_dh4_archive(dh4_plugin, version)
-    validate_dh5_archive(dh5_plugin, version)
+    validate_dh5_archive(dh5_plugin, version, require_signed=args.require_signed)
     update_metadata = write_update_metadata(dh5_plugin, version)
     update_metadata_sig = sign_update_metadata(
         update_metadata,

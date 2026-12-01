@@ -5,8 +5,8 @@ This file applies to the entire repository. Explicit user instructions take prec
 ## Objective and dual-target baseline
 
 Build and maintain **Buff Bot** (`VoK.BuffBot`) for Dungeons & Dragons Online (DDO) across both Dungeon Helper hosts:
-- **DH 4 (`src/`, `net8.0-windows`, `AnyCPU`)**: Out-of-process WinForms + interactive GDI+ `Form` HUD targeting pinned **VoK.Sdk 4.2.1.0**, plugin ID `7b64d8f2-9c31-4e7a-a8b5-1f42c8903d61`, plugin key `ddo-buff-bot`, Company `Warned`.
-- **DH 5 Beta (`src-dh5/`, `net10.0`, `x64`)**: In-process DX10/11 `ImGuiNET` plugin targeting pinned **VoK.Sdk 5.3.0.0**, `[PluginId("7b64d8f2-9c31-4e7a-a8b5-1f42c8903d61")]`, `[PluginName("Buff Bot")]`, `[AssemblyCompany("Warned")]`, `[PluginIcon("Icon.png")]` (36x36 embedded RGBA PNG).
+- **DH 4 (`src/`, `net8.0-windows`, `AnyCPU`)**: Out-of-process WinForms + interactive GDI+ `Form` HUD targeting pinned **VoK.Sdk 4.2.1.0**, plugin ID `2b33003c-5e26-40b2-9097-b14c2e7c66ca`, plugin key `ddo-buff-bot`, Company `Warned`.
+- **DH 5 Beta (`src-dh5/`, `net10.0`, `x64`)**: In-process DX10/11 `ImGuiNET` plugin targeting pinned **VoK.Sdk 5.3.0.0**, `[PluginId("2b33003c-5e26-40b2-9097-b14c2e7c66ca")]`, `[PluginName("Buff Bot")]`, `[AssemblyCompany("Warned")]`, `[PluginIcon("Icon.png")]` (36x36 embedded RGBA PNG).
 - **Shared Core (`src/*.cs` linked into `src-dh5/` and `tests/BuffBot.Tests.csproj`)**: `Contracts.cs`, `BuffEffectMatcher.cs`, `BuffQueueEngine.cs`, `HudPresentation.cs`, `UiThemePalette.cs`, and `Settings.cs` must stay 100% portable C# with zero WinForms, `System.Media`, `ImGuiNET`, or `VoK.Sdk` dependencies.
 
 Build with the .NET 10 SDK (`global.json`); do not merge `src/` and `src-dh5/` into one ZIP.

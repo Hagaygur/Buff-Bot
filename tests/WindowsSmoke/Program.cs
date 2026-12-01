@@ -112,7 +112,7 @@ internal static class Program
         RunTest("BuffBotPlugin implements IDdoPlugin with expected metadata", () =>
         {
             AssertTrue(ddoPluginIface.IsAssignableFrom(pluginType), "Implements IDdoPlugin");
-            AssertEqual(new Guid("7b64d8f2-9c31-4e7a-a8b5-1f42c8903d61"), GetProp<Guid>(plugin, "PluginId"), "PluginId");
+            AssertEqual(new Guid("2b33003c-5e26-40b2-9097-b14c2e7c66ca"), GetProp<Guid>(plugin, "PluginId"), "PluginId");
             AssertEqual("Buff Bot", GetProp<string>(plugin, "Name"), "Name");
             AssertEqual("ddo-buff-bot", GetProp<string>(plugin, "PluginKey"), "PluginKey");
             AssertEqual("Warned", GetProp<string>(plugin, "Author"), "Author");

@@ -6,7 +6,7 @@ using VoK.Sdk.Ddo;
 
 namespace VoK.BuffBot;
 
-[PluginId("7b64d8f2-9c31-4e7a-a8b5-1f42c8903d61")]
+[PluginId("2b33003c-5e26-40b2-9097-b14c2e7c66ca")]
 [PluginName("Buff Bot")]
 [PluginIcon("Icon.png")]
 public sealed class Dh5Plugin : IPlugin

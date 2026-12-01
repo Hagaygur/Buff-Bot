@@ -325,7 +325,7 @@ class PackagingSecurityAndDocsTests(unittest.TestCase):
             'CompactPill', 'ChipStrip', 'RadialRing',
             'EberronGold', 'CannithArcane', 'FeywildTwilight',
             'dh4-plugin.zip', 'dh5-plugin.zip', '/bb',
-            '7b64d8f2-9c31-4e7a-a8b5-1f42c8903d61',
+            '2b33003c-5e26-40b2-9097-b14c2e7c66ca',
             '38C3897AD429A949FE9CFE9B7064C3EC8DF4B6A0E93B261C79FEF27B2DA333AB',
         ):
             self.assertIn(required, readme, f'Expected {required} documented in README.md')
@@ -350,6 +350,8 @@ class PackagingSecurityAndDocsTests(unittest.TestCase):
                 meta = json.loads(archive.read('plugin.metadata').decode('utf-8'))
                 self.assertEqual(meta['UpdateSource'], UPDATE_SOURCE_URL)
             validate_dh5_archive(out, '1.0.0')
+            with self.assertRaisesRegex(AssertionError, 'exact 8 root entries'):
+                validate_dh5_archive(out, '1.0.0', require_signed=True)
 
     def test_write_update_metadata_emits_valid_sha512_feed(self):
         with tempfile.TemporaryDirectory() as folder:

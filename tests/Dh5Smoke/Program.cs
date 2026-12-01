@@ -20,7 +20,7 @@ using System.Threading.Tasks;
 
 internal static class Program
 {
-    private const string ExpectedPluginId = "7b64d8f2-9c31-4e7a-a8b5-1f42c8903d61";
+    private const string ExpectedPluginId = "2b33003c-5e26-40b2-9097-b14c2e7c66ca";
     private const string ExpectedPluginName = "Buff Bot";
     private const string ExpectedAuthor = "Warned";
     private const string ExpectedAssemblyName = "VoK.BuffBot";
