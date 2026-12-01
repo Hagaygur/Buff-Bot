@@ -109,6 +109,7 @@ Download the archive matching your Dungeon Helper version from **Releases** (nev
 - **Dungeon Helper 5 Beta (`5.3.0.0`, x64 DX10/11):** `BuffBot-<version>-dh5-plugin.zip`
   - Get Dungeon Helper 5 Beta at [https://beta.dungeonhelper.com](https://beta.dungeonhelper.com).
   - Install via **Plugins -> Install from zip**, then launch DDO in DX10 or DX11 (x64).
+  - Supports DH 5 in-app auto-updates via `UpdateSource` pointing to the latest release `plugin.metadata` feed (`SHA-512` verified).
 
 ---
 

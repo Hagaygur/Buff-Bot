@@ -14,6 +14,7 @@ import zipfile
 PLUGIN_NAME = 'Buff Bot'
 ASSEMBLY_BASE = 'VoK.BuffBot'
 DEFAULT_PRODUCT_URL = 'https://github.com/Hagaygur/Buff-Bot'
+DEFAULT_UPDATE_SOURCE = f'{DEFAULT_PRODUCT_URL}/releases/latest/download/plugin.metadata'
 
 
 def _tool_env():
@@ -122,7 +123,8 @@ def _sign_dll(openssl, key_path, cert_path, dll_path, temp_dir, env):
 
 
 def package_dh5(input_dir, output_zip, version, entitlement_path, entitlement_sig_path,
-                key_file=None, allow_unsigned=False, product_info_url=DEFAULT_PRODUCT_URL):
+                key_file=None, allow_unsigned=False, product_info_url=DEFAULT_PRODUCT_URL,
+                update_source=DEFAULT_UPDATE_SOURCE):
     input_dir = Path(input_dir)
     output_zip = Path(output_zip)
     dll_src = input_dir / f'{ASSEMBLY_BASE}.dll'
@@ -161,7 +163,7 @@ def package_dh5(input_dir, output_zip, version, entitlement_path, entitlement_si
         meta = {
             'PluginName': PLUGIN_NAME,
             'ProductInfoUrl': product_info_url,
-            'UpdateSource': '',
+            'UpdateSource': update_source,
             'CurrentVersion': f'{version}.0',
             'AllowedVersions': [{'Version': f'{version}.0'}],
         }
@@ -245,6 +247,7 @@ def main():
     parser.add_argument('--entitlement', type=Path, default=ci_dir / f'{PLUGIN_NAME}.entitlement')
     parser.add_argument('--entitlement-sig', type=Path, default=ci_dir / f'{PLUGIN_NAME}.entitlement.sig')
     parser.add_argument('--product-info-url', default=DEFAULT_PRODUCT_URL)
+    parser.add_argument('--update-source', default=DEFAULT_UPDATE_SOURCE)
     parser.add_argument('--allow-unsigned', action='store_true')
     args = parser.parse_args()
 
@@ -262,6 +265,7 @@ def main():
         key_file=args.key_file,
         allow_unsigned=args.allow_unsigned,
         product_info_url=args.product_info_url,
+        update_source=args.update_source,
     )
 
 

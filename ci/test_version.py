@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from package import iter_source_files
+from package import UPDATE_SOURCE_URL, iter_source_files, validate_dh5_archive, write_update_metadata
 from sign_dh5 import package_dh5
 from version import bump, classify, code_changed, commit_level
 
@@ -339,6 +340,39 @@ class PackagingSecurityAndDocsTests(unittest.TestCase):
                     sorted(archive.namelist()),
                     ['VoK.BuffBot.deps.json', 'VoK.BuffBot.dll', 'plugin.metadata'],
                 )
+                meta = json.loads(archive.read('plugin.metadata').decode('utf-8'))
+                self.assertEqual(meta['UpdateSource'], UPDATE_SOURCE_URL)
+            validate_dh5_archive(out, '1.0.0')
+
+    def test_write_update_metadata_emits_valid_sha512_feed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            dh5_zip = root / 'BuffBot-1.0.1-dh5-plugin.zip'
+            payload_bytes = b'PK\x03\x04dh5-plugin-update-feed-test'
+            dh5_zip.write_bytes(payload_bytes)
+            expected_sha512 = hashlib.sha512(payload_bytes).hexdigest().upper()
+
+            out_path = root / 'dist' / 'plugin.metadata'
+            written = write_update_metadata(dh5_zip, '1.0.1', output_path=out_path)
+            self.assertEqual(written, out_path)
+
+            feed = json.loads(out_path.read_text(encoding='utf-8'))
+            self.assertEqual(feed['PluginName'], 'Buff Bot')
+            self.assertEqual(feed['ProductInfoUrl'], 'https://github.com/Hagaygur/Buff-Bot')
+            self.assertEqual(feed['UpdateSource'], UPDATE_SOURCE_URL)
+            self.assertEqual(feed['CurrentVersion'], '1.0.1.0')
+            self.assertEqual(feed['Sequence'], 0)
+            self.assertIsNone(feed['MinimumVersion'])
+            self.assertEqual(len(feed['AllowedVersions']), 1)
+            entry = feed['AllowedVersions'][0]
+            self.assertEqual(entry['Version'], '1.0.1.0')
+            self.assertEqual(
+                entry['Url'],
+                'https://github.com/Hagaygur/Buff-Bot/releases/download/v1.0.1/BuffBot-1.0.1-dh5-plugin.zip',
+            )
+            self.assertEqual(len(entry['Checksum']), 128)
+            self.assertEqual(entry['Checksum'], expected_sha512)
+            self.assertEqual(entry['Checksum'], entry['Checksum'].upper())
 
 
 if __name__ == '__main__':

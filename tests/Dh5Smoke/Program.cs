@@ -24,6 +24,7 @@ internal static class Program
     private const string ExpectedPluginName = "Buff Bot";
     private const string ExpectedAuthor = "Warned";
     private const string ExpectedAssemblyName = "VoK.BuffBot";
+    private const string ExpectedUpdateSource = "https://github.com/Hagaygur/Buff-Bot/releases/latest/download/plugin.metadata";
 
     // DDO PropertyIDs verified end-to-end
     private const uint WeenieNamePropertyId = 0x0000011Cu;
@@ -249,10 +250,13 @@ internal static class Program
             var root = metaDoc.RootElement;
             string pluginName = root.GetProperty("PluginName").GetString() ?? "";
             string curVer = root.GetProperty("CurrentVersion").GetString() ?? "";
+            string updateSource = root.TryGetProperty("UpdateSource", out var updateProp) ? (updateProp.GetString() ?? "") : "";
             if (pluginName != ExpectedPluginName)
                 throw new Exception($"plugin.metadata PluginName mismatch: expected '{ExpectedPluginName}', got '{pluginName}'");
             if (string.IsNullOrWhiteSpace(curVer))
                 throw new Exception("plugin.metadata CurrentVersion is empty");
+            if (updateSource != ExpectedUpdateSource)
+                throw new Exception($"plugin.metadata UpdateSource mismatch: expected '{ExpectedUpdateSource}', got '{updateSource}'");
             bool allowedHasCurrent = root.GetProperty("AllowedVersions").EnumerateArray()
                 .Any(v => v.GetProperty("Version").GetString() == curVer);
             if (!allowedHasCurrent)
@@ -401,6 +405,7 @@ internal static class Program
         string metadataJson = JsonSerializer.Serialize(new
         {
             PluginName = ExpectedPluginName,
+            UpdateSource = ExpectedUpdateSource,
             CurrentVersion = "1.0.0",
             AllowedVersions = new[] { new { Version = "1.0.0" } }
         });

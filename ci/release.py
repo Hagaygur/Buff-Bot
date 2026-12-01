@@ -40,6 +40,7 @@ if lookup.returncode != 0:
 assets = [
     f'dist/BuffBot-{version}-dh4-plugin.zip',
     f'dist/BuffBot-{version}-dh5-plugin.zip',
+    'dist/plugin.metadata',
     f'dist/BuffBot-{version}-source.zip',
     'dist/contracts.json',
     'dist/version.json',

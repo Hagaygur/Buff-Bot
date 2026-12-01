@@ -11,6 +11,8 @@ namespace VoK.BuffBot;
 [PluginIcon("Icon.png")]
 public sealed class Dh5Plugin : IPlugin
 {
+    public const string UpdateSourceUrl = "https://github.com/Hagaygur/Buff-Bot/releases/latest/download/plugin.metadata";
+
     private Dh5BuffEngine? _engine;
     private Dh5BuffBotUi? _ui;
     private string _settingsFolder = DefaultSettingsFolder();
