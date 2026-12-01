@@ -1,0 +1,224 @@
+name: Build, test and release
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+# Serialize each branch through publication so two pushes cannot reserve the
+# same version. GitHub may coalesce pending runs; the newest push still builds.
+concurrency:
+  group: buff-bot-${{ github.event_name == 'pull_request' && github.ref || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test version policy and SDK verification
+        run: python -m unittest discover -s ci -p 'test_*.py' -v
+      - name: Install MSI extraction and Authenticode signing tools
+        run: sudo apt-get update && sudo apt-get install -y msitools osslsigncode
+      - name: Obtain verified DH 4 and DH 5 SDKs
+        run: python ci/get_sdk_linux.py --destination "$RUNNER_TEMP/buff-bot-sdk"
+      - name: Cross-compile Windows DH 4 and DH 5 solution
+        run: |
+          for configuration in Debug Release; do
+            dotnet build BuffBot.sln -c "$configuration" -warnaserror "-p:DungeonHelperDir=$DH_SDK_DIR" "-p:Dh5SdkDir=$DH5_SDK_DIR"
+            python ci/check_build_output.py "src/bin/$configuration/net8.0-windows" "$configuration" --target dh4
+            python ci/check_build_output.py "src-dh5/bin/x64/$configuration/net10.0" "$configuration" --target dh5
+          done
+          # Repeated Release builds must recreate the DH 4 ZIP after loose files are removed.
+          dotnet build BuffBot.sln -c Release -warnaserror "-p:DungeonHelperDir=$DH_SDK_DIR" "-p:Dh5SdkDir=$DH5_SDK_DIR"
+          python ci/check_build_output.py src/bin/Release/net8.0-windows Release --target dh4
+          python ci/check_build_output.py src-dh5/bin/x64/Release/net10.0 Release --target dh5
+      - name: Run portable behavioral tests
+        run: dotnet run --project tests/BuffBot.Tests.csproj -c Release --no-build -- --contracts dist/contracts-linux.json
+      - name: Sign/package DH 5 bundle and run Dh5Smoke on Linux
+        env:
+          DH_AUTHOR_KEY_B64: ${{ secrets.DH_AUTHOR_KEY_B64 }}
+        run: |
+          HAS_ENT=0
+          if [ -f "ci/Buff Bot.entitlement" ] && [ -f "ci/Buff Bot.entitlement.sig" ]; then
+            HAS_ENT=1
+          fi
+          if [ -n "$DH_AUTHOR_KEY_B64" ]; then
+            python ci/sign_dh5.py --version 1.0.0 --input-dir src-dh5/bin/x64/Release/net10.0 --output dist/BuffBot-1.0.0-dh5-plugin.zip
+            if [ "$HAS_ENT" -eq 1 ]; then
+              dotnet run --project tests/Dh5Smoke/Dh5Smoke.csproj -c Release --no-build -- dist/BuffBot-1.0.0-dh5-plugin.zip "$DH5_SDK_DIR" --require-signed
+            else
+              dotnet run --project tests/Dh5Smoke/Dh5Smoke.csproj -c Release --no-build -- dist/BuffBot-1.0.0-dh5-plugin.zip "$DH5_SDK_DIR"
+            fi
+          else
+            python ci/sign_dh5.py --version 1.0.0 --input-dir src-dh5/bin/x64/Release/net10.0 --output dist/BuffBot-1.0.0-dh5-plugin.zip --allow-unsigned
+            dotnet run --project tests/Dh5Smoke/Dh5Smoke.csproj -c Release --no-build -- dist/BuffBot-1.0.0-dh5-plugin.zip "$DH5_SDK_DIR"
+          fi
+
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    outputs:
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          # 8 supplies the test runtime; global.json selects SDK 10 for builds.
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test version policy
+        run: python -m unittest discover -s ci -p test_*.py -v
+      - name: Run behavioral tests and observe contracts
+        shell: pwsh
+        run: |
+          dotnet run --project tests/BuffBot.Tests.csproj -c Release -- --contracts dist/contracts.json
+          if ($LASTEXITCODE -ne 0) { throw 'Behavioral tests failed; no release is permitted.' }
+      - name: Compare with last stable release
+        id: version
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tags = @(git tag --merged HEAD --list 'v*' | Where-Object { $_ -match '^v[1-9]\d*\.\d+\.\d+$' } | Sort-Object { [version]$_.Substring(1) })
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read tags.' }
+          if ($tags.Count -eq 0) {
+            python ci/version.py
+          } else {
+            $highestTag = $tags[-1]
+            $base = $null
+            $headCommit = git rev-parse HEAD
+            for ($i = $tags.Count - 1; $i -ge 0; $i--) {
+              $candidate = $tags[$i]
+              gh release download $candidate --pattern contracts.json --dir dist/baseline --clobber 2>$null
+              if ($LASTEXITCODE -eq 0) {
+                $base = $candidate
+                Copy-Item dist/baseline/contracts.json dist/previous-contracts.json
+                break
+              }
+              $tagCommit = git rev-list -n 1 $candidate
+              if ($tagCommit -eq $headCommit) {
+                $raw = gh release view $candidate --json isDraft 2>$null
+                if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($raw)) {
+                  $release = $raw | ConvertFrom-Json
+                  if ($release.isDraft) {
+                    $base = $candidate
+                    Copy-Item dist/contracts.json dist/previous-contracts.json
+                    break
+                  }
+                }
+              }
+            }
+            if (-not $base) {
+              throw 'Baseline contract missing. Restore the previous release asset before retrying.'
+            }
+            python ci/version.py --base $base --tag-floor $highestTag
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'Version selection failed.' }
+      - name: Obtain verified DH 4 and DH 5 SDKs
+        shell: pwsh
+        run: ./ci/Get-Sdk.ps1
+      - name: Verify Debug output
+        shell: pwsh
+        run: |
+          dotnet build BuffBot.sln -c Debug -warnaserror "-p:DungeonHelperDir=$env:DH_SDK_DIR" "-p:Dh5SdkDir=$env:DH5_SDK_DIR"
+          if ($LASTEXITCODE -ne 0) { throw 'Debug build failed.' }
+          python ci/check_build_output.py src/bin/Debug/net8.0-windows Debug --target dh4
+          if ($LASTEXITCODE -ne 0) { throw 'DH 4 Debug output validation failed.' }
+          python ci/check_build_output.py src-dh5/bin/x64/Debug/net10.0 Debug --target dh5
+          if ($LASTEXITCODE -ne 0) { throw 'DH 5 Debug output validation failed.' }
+      - name: Build and package DH 4 and DH 5
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          PUBLISH_RELEASE: ${{ steps.version.outputs.publish }}
+          DH_AUTHOR_KEY_B64: ${{ secrets.DH_AUTHOR_KEY_B64 }}
+        run: |
+          $hasKey = -not [string]::IsNullOrWhiteSpace($env:DH_AUTHOR_KEY_B64)
+          if ($env:PUBLISH_RELEASE -eq 'true' -and -not $hasKey) {
+            throw 'DH_AUTHOR_KEY_B64 secret is required for publish/release builds.'
+          }
+          if ($hasKey) {
+            ./build.ps1 -DungeonHelperDir $env:DH_SDK_DIR -Dh5SdkDir $env:DH5_SDK_DIR -Version $env:RELEASE_VERSION
+          } else {
+            ./build.ps1 -DungeonHelperDir $env:DH_SDK_DIR -Dh5SdkDir $env:DH5_SDK_DIR -Version $env:RELEASE_VERSION -AllowUnsigned
+          }
+          python ci/check_build_output.py src/bin/Release/net8.0-windows Release --version $env:RELEASE_VERSION --target dh4
+          if ($LASTEXITCODE -ne 0) { throw 'DH 4 Release output validation failed.' }
+          python ci/check_build_output.py src-dh5/bin/x64/Release/net10.0 Release --version $env:RELEASE_VERSION --target dh5
+          if ($LASTEXITCODE -ne 0) { throw 'DH 5 Release output validation failed.' }
+      - name: Windows DH 4 plugin and layout smoke test
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          dotnet run --project tests/WindowsSmoke/WindowsSmoke.csproj -c Release -- "dist/BuffBot-$env:RELEASE_VERSION-dh4-plugin.zip" "$env:DH_SDK_DIR"
+          if ($LASTEXITCODE -ne 0) { throw 'Windows smoke test failed.' }
+      - name: DH 5 plugin trust, PE, and lifecycle smoke test
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          PUBLISH_RELEASE: ${{ steps.version.outputs.publish }}
+          DH_AUTHOR_KEY_B64: ${{ secrets.DH_AUTHOR_KEY_B64 }}
+        run: |
+          $hasKey = -not [string]::IsNullOrWhiteSpace($env:DH_AUTHOR_KEY_B64)
+          $hasEnt = (Test-Path 'ci/Buff Bot.entitlement') -and (Test-Path 'ci/Buff Bot.entitlement.sig')
+          if ($hasEnt -and ($hasKey -or $env:PUBLISH_RELEASE -eq 'true')) {
+            dotnet run --project tests/Dh5Smoke/Dh5Smoke.csproj -c Release -- "dist/BuffBot-$env:RELEASE_VERSION-dh5-plugin.zip" "$env:DH5_SDK_DIR" --require-signed
+          } else {
+            dotnet run --project tests/Dh5Smoke/Dh5Smoke.csproj -c Release -- "dist/BuffBot-$env:RELEASE_VERSION-dh5-plugin.zip" "$env:DH5_SDK_DIR"
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'DH 5 smoke test failed.' }
+      - name: Validate packages and create separate source archive
+        run: python ci/package.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: buff-bot-${{ github.sha }}
+          if-no-files-found: error
+          path: |
+            dist/*-dh4-plugin.zip
+            dist/*-dh5-plugin.zip
+            dist/*-source.zip
+            dist/contracts.json
+            dist/version.json
+            dist/SHA256SUMS.txt
+
+  release:
+    needs: [build, linux]
+    if: github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch && needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: buff-bot-${{ github.sha }}
+          path: dist
+      - name: Publish tagged release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python ci/release.py

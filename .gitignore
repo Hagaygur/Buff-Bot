@@ -1,0 +1,12 @@
+**/bin/
+**/obj/
+**/__pycache__/
+*.pyc
+.vs/
+dist/
+.build/
+.sdk-cache/
+*.user
+*.key
+*.pfx
+signing.*

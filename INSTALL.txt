@@ -1,0 +1,38 @@
+BUFF BOT (VoK.BuffBot)
+
+INSTALL THE ARCHIVE MATCHING YOUR DUNGEON HELPER VERSION.
+NEVER install BuffBot-X.Y.Z-source.zip into Dungeon Helper.
+
+=== DUNGEON HELPER 4 (4.2.1.0, Windows .NET 8) ===
+Install BuffBot-X.Y.Z-dh4-plugin.zip directly.
+1. Close DDO. Open Dungeon Helper Settings -> Add plugin from zip file.
+2. Select BuffBot-X.Y.Z-dh4-plugin.zip.
+3. If asked to overwrite the existing BuffBot folder, choose Yes.
+4. Fully exit Dungeon Helper from its tray icon, restart it, then launch DDO.
+
+If DH 4 refuses the update or reports a file in use:
+Close DDO and DH, extract the ZIP, and copy the contents of plugins\BuffBot
+into %APPDATA%\Dungeon Helper\plugins\BuffBot\ while keeping settings/logs.
+
+=== DUNGEON HELPER 5 BETA (5.3.0.0, x64, DirectX 10/11) ===
+Install BuffBot-X.Y.Z-dh5-plugin.zip directly.
+1. Close DDO. Open Dungeon Helper 5 Beta Plugins -> Install from zip.
+2. Select BuffBot-X.Y.Z-dh5-plugin.zip.
+3. Launch DDO in DX10 or DX11 (x64). Per-character settings live under:
+   %LocalAppData%\DungeonHelperData\plugins\Buff Bot\
+
+QUICK START
+- Default unified recast hotkey: Ctrl+Shift+B (casts the highest-priority
+  missing or expiring ready buff, then advances after a 2.2s pending-cast grace).
+- Three buff categories:
+  * Core (Always On)
+  * Secondary (Nice to Have)
+  * Pre-Fight (Combat Prep) — armed via hotkey or /bb prep
+- Chat commands (/bb or /buffbot):
+  /bb status | /bb cast | /bb core | /bb opt | /bb prep [off|cast] |
+  /bb snooze [clear] | /bb town | /bb hud [pill|strip|reset] |
+  /bb theme <eberron|cannith|feywild> | /bb help
+
+LOSSLESS SCALING (DH 4)
+ExcludeFromCapture defaults to true (Windows WDA_EXCLUDEFROMCAPTURE).
+DH 5 Beta renders directly inside DDO's DX10/11 frame via ImGuiNET.

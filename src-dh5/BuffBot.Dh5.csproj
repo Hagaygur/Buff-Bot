@@ -1,0 +1,49 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Platforms>x64</Platforms>
+    <Platform>x64</Platform>
+    <PlatformTarget>x64</PlatformTarget>
+    <AssemblyName>VoK.BuffBot</AssemblyName>
+    <RootNamespace>VoK.BuffBot</RootNamespace>
+    <Version>1.0.0</Version>
+    <AssemblyTitle>Buff Bot</AssemblyTitle>
+    <Product>Buff Bot</Product>
+    <Authors>Warned</Authors>
+    <Company>Warned</Company>
+    <Description>DDO Buff Bot for Dungeon Helper 5 Beta: intelligent prioritized self-buff tracker, calm peripheral HUD, and single-button recast queue</Description>
+    <Nullable>enable</Nullable>
+    <LangVersion>13.0</LangVersion>
+    <Deterministic>true</Deterministic>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Dh5SdkDir Condition="'$(Dh5SdkDir)' == '' And '$(DungeonHelper5Dir)' != ''">$(DungeonHelper5Dir)</Dh5SdkDir>
+    <Dh5SdkDir Condition="'$(Dh5SdkDir)' == '' And '$(DH5_SDK_DIR)' != ''">$(DH5_SDK_DIR)</Dh5SdkDir>
+    <Dh5SdkDir Condition="'$(Dh5SdkDir)' == ''">$(MSBuildThisFileDirectory)../.sdk-cache/dh5</Dh5SdkDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="VoK.Sdk">
+      <HintPath>$(Dh5SdkDir)/VoK.Sdk.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="..\src\Icon.png" Link="Icon.png" LogicalName="VoK.BuffBot.Icon.png" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\src\Contracts.cs" Link="Shared\Contracts.cs" />
+    <Compile Include="..\src\BuffEffectMatcher.cs" Link="Shared\BuffEffectMatcher.cs" />
+    <Compile Include="..\src\BuffQueueEngine.cs" Link="Shared\BuffQueueEngine.cs" />
+    <Compile Include="..\src\HudPresentation.cs" Link="Shared\HudPresentation.cs" />
+    <Compile Include="..\src\UiThemePalette.cs" Link="Shared\UiThemePalette.cs" />
+    <Compile Include="..\src\Settings.cs" Link="Shared\Settings.cs" />
+  </ItemGroup>
+
+  <Target Name="CheckDh5Sdk" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="!Exists('$(Dh5SdkDir)/VoK.Sdk.dll')" Text="DH 5 VoK.Sdk.dll (5.3.0.0) not found at '$(Dh5SdkDir)'. Set DH5_SDK_DIR, -p:Dh5SdkDir=&lt;dir&gt;, or run ci/Get-Sdk.ps1." />
+  </Target>
+</Project>
