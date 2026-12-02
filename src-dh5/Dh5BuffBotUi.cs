@@ -54,8 +54,11 @@ internal sealed class Dh5BuffBotUi : IDisposable
 
     private readonly Dh5Plugin _plugin;
     private readonly Dh5BuffEngine _engine;
+    private readonly DynamicTextFitter _textFitter = new();
+    private readonly RatchetWidthSmoother _hudWidthSmoother = new();
 
     private UiThemePalette _palette = UiThemePalette.EberronGold;
+    private float _lastHudFontSize = -1f;
 
     // Micro-HUD edit / preview / drag state (zero disk I/O until mouse release)
     private double _previewUntil = double.NegativeInfinity;
@@ -115,6 +118,8 @@ internal sealed class Dh5BuffBotUi : IDisposable
             _lastScannedAbilitiesRef = null;
             _hudDragging = false;
             _hudDragPreviewActive = false;
+            _textFitter.Reset();
+            _hudWidthSmoother.Reset();
         }
 
         bool windowVisible = _plugin.WindowVisible;
@@ -163,6 +168,12 @@ internal sealed class Dh5BuffBotUi : IDisposable
 
         var font = ImGui.GetFont();
         float hudFontSize = Math.Clamp(settings.FontSizePixels, HudPresentation.MinFontSizePixels, HudPresentation.MaxFontSizePixels);
+        if (Math.Abs(hudFontSize - _lastHudFontSize) > 0.01f)
+        {
+            _lastHudFontSize = hudFontSize;
+            _textFitter.Reset();
+            _hudWidthSmoother.Reset();
+        }
         float digitWidth = MeasureDigitWidth(font, hudFontSize);
         float punctWidth = MeasureTextSize(font, hudFontSize, ":").X;
 
@@ -188,15 +199,15 @@ internal sealed class Dh5BuffBotUi : IDisposable
 
         if (frame.Style == HudDisplayStyle.RadialRing)
         {
-            RenderRadialRingHud(frame, snapshot, settings, font, hudFontSize, digitWidth, punctWidth, vpPos, vpSize, normX, normY, editing);
+            RenderRadialRingHud(frame, snapshot, settings, font, hudFontSize, digitWidth, punctWidth, vpPos, vpSize, normX, normY, editing, now);
         }
         else if (frame.Style == HudDisplayStyle.ChipStrip && frame.Chips.Length > 0)
         {
-            RenderChipStripHud(frame, snapshot, settings, font, hudFontSize, digitWidth, punctWidth, vpPos, vpSize, normX, normY, editing);
+            RenderChipStripHud(frame, snapshot, settings, font, hudFontSize, digitWidth, punctWidth, vpPos, vpSize, normX, normY, editing, now);
         }
         else
         {
-            RenderCompactPillHud(frame, snapshot, settings, font, hudFontSize, digitWidth, punctWidth, vpPos, vpSize, normX, normY, editing);
+            RenderCompactPillHud(frame, snapshot, settings, font, hudFontSize, digitWidth, punctWidth, vpPos, vpSize, normX, normY, editing, now);
         }
     }
 
@@ -212,10 +223,11 @@ internal sealed class Dh5BuffBotUi : IDisposable
         Vector2 vpSize,
         double normX,
         double normY,
-        bool editing)
+        bool editing,
+        double now)
     {
         // Compact peripheral pill: ~28-30px height at default 14px font.
-        float pillHeight = Math.Clamp(fontSize + 15f, 28f, 44f);
+        float pillHeight = Math.Clamp(fontSize + 15f, 28f, 48f);
         float accentBarWidth = 3f;
         float padX = 9f;
         float gap = 8f;
@@ -243,24 +255,45 @@ internal sealed class Dh5BuffBotUi : IDisposable
                 ? string.Create(CultureInfo.InvariantCulture, $"Prep {snapshot.PreFightRemainingSeconds:0.0}s")
                 : "Prep");
 
-        // Fixed template widths guarantee 0.000 px horizontal layout jitter across countdown/sequence ticks.
-        float titleW = seqActive
-            ? Math.Clamp(MeasureTextSize(font, fontSize, "Casting 99/99 • Animation 9.9s").X, 150f, 230f)
-            : Math.Clamp(MeasureTextSize(font, fontSize, title).X, 42f, 210f);
-        float extraW = extraBadge.Length > 0 ? MeasureTextSize(font, fontSize * 0.88f, extraBadge).X + 10f : 0f;
-        float gcdW = showGcdIndicator ? MeasureTextSize(font, fontSize * 0.85f, "GCD 9.9s").X + 10f : 0f;
-        string rightBtnTemplate = seqActive
-            ? "Stop"
-            : (snapshot.PreFightArmed ? "Prep 999.9s" : "Prep");
-        float prepW = MeasureTextSize(font, fontSize * 0.85f, rightBtnTemplate).X + 12f;
-
+        // Compute fixed right-hand widths FIRST using canonical digit templates (0.000 px jitter).
         float microRingSlotW = 16f;
         float microRingGap = 5f;
-        float pillWidth = accentBarWidth + padX + titleW + gap + microRingSlotW + microRingGap + (float)timerSlot.SlotWidthPx
+        float timerCanonW = MeasureTextSize(font, fontSize, DynamicTextFitter.CanonicalizeDigits(timerText)).X;
+        float timerSlotW = Math.Max((float)timerSlot.SlotWidthPx, timerCanonW + 2f);
+        float badgeFontSize = fontSize * 0.85f;
+        float smallBtnFontSize = fontSize * 0.82f;
+        float extraW = extraBadge.Length > 0
+            ? MeasureTextSize(font, badgeFontSize, DynamicTextFitter.CanonicalizeDigits(extraBadge)).X + 12f
+            : 0f;
+        float gcdW = showGcdIndicator
+            ? MeasureTextSize(font, smallBtnFontSize, "GCD 8.8s").X + 12f
+            : 0f;
+        string rightBtnTemplate = seqActive
+            ? "Stop"
+            : (snapshot.PreFightArmed ? "Prep 888.8s" : "Prep");
+        float prepW = MeasureTextSize(font, smallBtnFontSize, rightBtnTemplate).X + 14f;
+
+        float rightTotalW = gap + microRingSlotW + microRingGap + timerSlotW
             + (extraW > 0f ? gap + extraW : 0f)
             + (gcdW > 0f ? gap + gcdW : 0f)
-            + gap + prepW + padX;
-        pillWidth = Math.Clamp(pillWidth, 176f, Math.Min(600f, vpSize.X - 16f));
+            + gap + prepW;
+
+        string titleCanon = DynamicTextFitter.CanonicalizeDigits(title);
+        float desiredTitleW = seqActive
+            ? Math.Max(MeasureTextSize(font, fontSize, titleCanon).X + 4f, MeasureTextSize(font, fontSize, "Casting 88/88 • Animation 8.8s").X + 4f)
+            : Math.Max(42f, MeasureTextSize(font, fontSize, titleCanon).X + 4f);
+
+        float maxPillW = Math.Max(176f, Math.Min(640f, vpSize.X - 16f));
+        float targetPillW = accentBarWidth + padX + desiredTitleW + rightTotalW + padX;
+        float pillWidth = _hudWidthSmoother.Update(
+            (int)HudDisplayStyle.CompactPill,
+            targetPillW,
+            minWidthPx: 176f,
+            maxWidthPx: maxPillW,
+            nowSeconds: now);
+
+        float innerWidth = Math.Max(40f, pillWidth - accentBarWidth - padX - padX);
+        float availTitleW = Math.Max(40f, innerWidth - rightTotalW);
 
         var (winX, winY) = HudPresentation.ComputeWindowPosition(
             (int)Math.Round(vpPos.X),
@@ -315,20 +348,21 @@ internal sealed class Dh5BuffBotUi : IDisposable
                 : ArgbToImU32(frame.BorderColorArgb);
             dl.AddRect(p0, p1, borderCol, rounding, borderThickness, ImDrawFlags.None);
 
-            float textY = p0.Y + Math.Max(2f, (pillHeight - fontSize) * 0.5f);
             float cursorX = p0.X + accentBarWidth + padX;
 
-            // Primary buff name (clipped to titleW so long names never bleed over the countdown slot)
-            dl.PushClipRect(new Vector2(cursorX, p0.Y), new Vector2(cursorX + titleW, p1.Y), true);
-            try
-            {
-                dl.AddText(font, fontSize, new Vector2(cursorX, textY), ArgbToImU32(frame.PrimaryTextColorArgb), title);
-            }
-            finally
-            {
-                dl.PopClipRect();
-            }
-            cursorX += titleW + gap;
+            // Primary buff name dynamically scaled & clipped to exact availTitleW
+            DrawFittedText(
+                dl,
+                font,
+                slotKey: "pill.title",
+                text: title,
+                baseFontSize: fontSize,
+                boxMin: new Vector2(cursorX, p0.Y + 1f),
+                boxMax: new Vector2(cursorX + availTitleW, p1.Y - 1f),
+                color: ArgbToImU32(frame.PrimaryTextColorArgb),
+                alignX: 0f,
+                minScale: 0.62f);
+            cursorX += availTitleW + gap;
 
             // Fixed 16px micro-radial arc slot right before tabular countdown (0.000 px horizontal jitter)
             Vector2 microCenter = new(cursorX + microRingSlotW * 0.5f, p0.Y + pillHeight * 0.5f);
@@ -347,10 +381,19 @@ internal sealed class Dh5BuffBotUi : IDisposable
             }
             cursorX += microRingSlotW + microRingGap;
 
-            // 0.000 px zero-jitter tabular countdown slot (right-aligned inside fixed slot)
-            float timerX = cursorX + (float)timerSlot.RightAlignedOffsetPx;
-            dl.AddText(font, fontSize, new Vector2(timerX, textY), ArgbToImU32(frame.AccentColorArgb), timerSlot.Text);
-            cursorX += (float)timerSlot.SlotWidthPx;
+            // 0.000 px zero-jitter tabular countdown slot (right-aligned & dynamically fitted inside fixed slot)
+            DrawFittedText(
+                dl,
+                font,
+                slotKey: "pill.timer",
+                text: timerSlot.Text,
+                baseFontSize: fontSize,
+                boxMin: new Vector2(cursorX, p0.Y + 1f),
+                boxMax: new Vector2(cursorX + timerSlotW, p1.Y - 1f),
+                color: ArgbToImU32(frame.AccentColorArgb),
+                alignX: 1f,
+                minScale: 0.65f);
+            cursorX += timerSlotW;
 
             // +N queued badge
             if (extraW > 0f)
@@ -359,14 +402,19 @@ internal sealed class Dh5BuffBotUi : IDisposable
                 float badgeH = Math.Max(16f, pillHeight - 10f);
                 float badgeY = p0.Y + (pillHeight - badgeH) * 0.5f;
                 Vector2 b0 = new(cursorX, badgeY);
-                Vector2 b1 = new(cursorX + extraW, badgeY + badgeH);
+                Vector2 b1 = new(Math.Min(p1.X - padX, cursorX + extraW), badgeY + badgeH);
                 dl.AddRectFilled(b0, b1, ArgbToImU32(WithAlpha(_palette.SurfaceControlArgb, Math.Min(240, frame.OpacityByte + 15))), 4f);
-                dl.AddText(
+                DrawFittedText(
+                    dl,
                     font,
-                    fontSize * 0.85f,
-                    new Vector2(cursorX + 5f, p0.Y + (pillHeight - fontSize * 0.85f) * 0.5f),
-                    ArgbToImU32(frame.MutedTextColorArgb),
-                    extraBadge);
+                    slotKey: "pill.extra",
+                    text: extraBadge,
+                    baseFontSize: badgeFontSize,
+                    boxMin: new Vector2(b0.X + 3f, b0.Y),
+                    boxMax: new Vector2(b1.X - 3f, b1.Y),
+                    color: ArgbToImU32(frame.MutedTextColorArgb),
+                    alignX: 0.5f,
+                    minScale: 0.65f);
                 cursorX += extraW;
             }
 
@@ -377,23 +425,28 @@ internal sealed class Dh5BuffBotUi : IDisposable
                 float gcdH = Math.Max(16f, pillHeight - 10f);
                 float gcdY = p0.Y + (pillHeight - gcdH) * 0.5f;
                 Vector2 g0 = new(cursorX, gcdY);
-                Vector2 g1 = new(cursorX + gcdW, gcdY + gcdH);
+                Vector2 g1 = new(Math.Min(p1.X - padX, cursorX + gcdW), gcdY + gcdH);
                 dl.AddRectFilled(g0, g1, ArgbToImU32(WithAlpha(_palette.SurfaceControlArgb, Math.Min(240, frame.OpacityByte + 15))), 4f);
-                dl.AddText(
+                DrawFittedText(
+                    dl,
                     font,
-                    fontSize * 0.82f,
-                    new Vector2(cursorX + 5f, p0.Y + (pillHeight - fontSize * 0.82f) * 0.5f),
-                    ArgbToImU32(_palette.PendingAccentArgb),
-                    gcdBadge);
+                    slotKey: "pill.gcd",
+                    text: gcdBadge,
+                    baseFontSize: smallBtnFontSize,
+                    boxMin: new Vector2(g0.X + 3f, g0.Y),
+                    boxMax: new Vector2(g1.X - 3f, g1.Y),
+                    color: ArgbToImU32(_palette.PendingAccentArgb),
+                    alignX: 0.5f,
+                    minScale: 0.65f);
                 cursorX += gcdW;
             }
 
-            // Tiny [Prep] or [Stop] button on the right
-            cursorX += gap;
+            // Tiny [Prep] or [Stop] button pinned cleanly inside right edge
             float prepBtnH = Math.Max(18f, pillHeight - 8f);
             float prepBtnY = p0.Y + (pillHeight - prepBtnH) * 0.5f;
-            Vector2 prepMin = new(cursorX, prepBtnY);
-            Vector2 prepMax = new(cursorX + prepW, prepBtnY + prepBtnH);
+            float prepLeft = Math.Min(cursorX + gap, p1.X - padX - prepW);
+            Vector2 prepMin = new(Math.Max(p0.X + accentBarWidth + 4f, prepLeft), prepBtnY);
+            Vector2 prepMax = new(Math.Min(p1.X - padX, prepMin.X + prepW), prepBtnY + prepBtnH);
 
             bool prepHovered = IsMouseInRect(prepMin, prepMax);
             uint prepBg = seqActive
@@ -406,12 +459,17 @@ internal sealed class Dh5BuffBotUi : IDisposable
                 : ArgbToImU32(_palette.TextPrimaryArgb);
 
             dl.AddRectFilled(prepMin, prepMax, prepBg, 4f);
-            dl.AddText(
+            DrawFittedText(
+                dl,
                 font,
-                fontSize * 0.82f,
-                new Vector2(prepMin.X + 6f, p0.Y + (pillHeight - fontSize * 0.82f) * 0.5f),
-                prepTextCol,
-                rightBtnLabel);
+                slotKey: "pill.prep",
+                text: rightBtnLabel,
+                baseFontSize: smallBtnFontSize,
+                boxMin: new Vector2(prepMin.X + 4f, prepMin.Y),
+                boxMax: new Vector2(prepMax.X - 4f, prepMax.Y),
+                color: prepTextCol,
+                alignX: 0.5f,
+                minScale: 0.65f);
 
             // Interactive hitboxes & drag-to-move (saving ONLY on mouse release)
             HandleHudInteraction(
@@ -458,10 +516,11 @@ internal sealed class Dh5BuffBotUi : IDisposable
         Vector2 vpSize,
         double normX,
         double normY,
-        bool editing)
+        bool editing,
+        double now)
     {
-        // Compact peripheral radial widget: ~52-56px ring + fixed-width clipped buff name + compact [Prep]/[Stop] (0.000 px width jitter).
-        float ringDiameter = Math.Clamp(fontSize * 3.85f, 52f, 64f);
+        // Compact peripheral radial widget: ring + dynamically fitted buff name/subtitle + compact [Prep]/[Stop].
+        float ringDiameter = Math.Clamp(fontSize * 3.85f, 52f, 68f);
         float widgetHeight = ringDiameter + 12f;
         float accentBarWidth = 3f;
         float padX = 9f;
@@ -511,12 +570,26 @@ internal sealed class Dh5BuffBotUi : IDisposable
                 : "Prep");
         string rightBtnTemplate = seqActive
             ? "Stop"
-            : (snapshot.PreFightArmed ? "Prep 999.9s" : "Prep");
+            : (snapshot.PreFightArmed ? "Prep 888.8s" : "Prep");
 
-        float infoColW = Math.Clamp(fontSize * 10.2f, 134f, 196f);
-        float prepW = MeasureTextSize(font, fontSize * 0.85f, rightBtnTemplate).X + 12f;
-        float widgetWidth = accentBarWidth + padX + ringDiameter + gap + infoColW + gap + prepW + padX;
-        widgetWidth = Math.Clamp(widgetWidth, 240f, Math.Min(540f, vpSize.X - 16f));
+        float subFontSize = Math.Clamp(fontSize * 0.82f, 9f, 20f);
+        float smallBtnFontSize = fontSize * 0.82f;
+        float prepW = MeasureTextSize(font, smallBtnFontSize, rightBtnTemplate).X + 14f;
+
+        float desiredTitleW = MeasureTextSize(font, fontSize, DynamicTextFitter.CanonicalizeDigits(title)).X + 4f;
+        float desiredSubW = string.IsNullOrEmpty(subtitle)
+            ? 0f
+            : MeasureTextSize(font, subFontSize, DynamicTextFitter.CanonicalizeDigits(subtitle)).X + 4f;
+        float desiredInfoColW = Math.Max(Math.Clamp(fontSize * 9.5f, 124f, 180f), Math.Max(desiredTitleW, desiredSubW));
+
+        float maxWidgetW = Math.Max(240f, Math.Min(560f, vpSize.X - 16f));
+        float targetWidgetW = accentBarWidth + padX + ringDiameter + gap + desiredInfoColW + gap + prepW + padX;
+        float widgetWidth = _hudWidthSmoother.Update(
+            (int)HudDisplayStyle.RadialRing,
+            targetWidgetW,
+            minWidthPx: 240f,
+            maxWidthPx: maxWidgetW,
+            nowSeconds: now);
 
         var (winX, winY) = HudPresentation.ComputeWindowPosition(
             (int)Math.Round(vpPos.X),
@@ -593,37 +666,55 @@ internal sealed class Dh5BuffBotUi : IDisposable
                 dl.AddCircle(ringCenter, ringRadius, arcCol, 36, 2.8f);
             }
 
-            // Centered tabular countdown inside the radial ring
-            float timerFontSize = Math.Clamp(fontSize * 0.84f, 10f, 20f);
-            Vector2 timerSize = MeasureTextSize(font, timerFontSize, timerText);
-            Vector2 timerPos = new(ringCenter.X - (timerSize.X * 0.5f), ringCenter.Y - (timerSize.Y * 0.5f));
-            dl.PushClipRect(
-                new Vector2(ringCenter.X - ringRadius + 2f, ringCenter.Y - ringRadius + 2f),
-                new Vector2(ringCenter.X + ringRadius - 2f, ringCenter.Y + ringRadius - 2f),
-                true);
-            try
-            {
-                dl.AddText(font, timerFontSize, timerPos, ArgbToImU32(frame.AccentColorArgb), timerText);
-            }
-            finally
-            {
-                dl.PopClipRect();
-            }
+            // Dynamically fitted countdown inside the ring's inscribed chord width (never touches circle stroke!)
+            float baseTimerFontSize = Math.Clamp(fontSize * 0.84f, 10f, 20f);
+            float inscribedChordW = Math.Max(16f, (ringRadius - 4f) * 1.68f);
+            DrawFittedText(
+                dl,
+                font,
+                slotKey: "radial.timer",
+                text: timerText,
+                baseFontSize: baseTimerFontSize,
+                boxMin: new Vector2(ringCenter.X - (inscribedChordW * 0.5f), ringCenter.Y - ringRadius + 3f),
+                boxMax: new Vector2(ringCenter.X + (inscribedChordW * 0.5f), ringCenter.Y + ringRadius - 3f),
+                color: ArgbToImU32(frame.AccentColorArgb),
+                alignX: 0.5f,
+                minScale: 0.50f);
 
-            // Clipped buff name + subtle subtitle right beside the ring
+            // Dynamically fitted buff name + subtitle right beside the ring
             float infoX = p0.X + accentBarWidth + padX + ringDiameter + gap;
-            float subFontSize = Math.Clamp(fontSize * 0.82f, 9f, 20f);
-            float blockHeight = fontSize + 3f + subFontSize;
-            float titleY = p0.Y + Math.Max(4f, (widgetHeight - blockHeight) * 0.5f);
-            float subY = titleY + fontSize + 3f;
+            float prepX = Math.Max(infoX + 48f + gap, p1.X - padX - prepW);
+            float availInfoW = Math.Max(48f, prepX - gap - infoX);
 
-            dl.PushClipRect(new Vector2(infoX, p0.Y + 2f), new Vector2(infoX + infoColW, p1.Y - 2f), true);
+            float fittedTitlePx = _textFitter.FitFontSize(
+                "radial.title",
+                title,
+                fontSize,
+                availInfoW,
+                (canon, px) => MeasureTextSize(font, px, canon).X,
+                minScale: 0.62f);
+            float fittedSubPx = string.IsNullOrEmpty(subtitle)
+                ? 0f
+                : _textFitter.FitFontSize(
+                    "radial.subtitle",
+                    subtitle,
+                    subFontSize,
+                    availInfoW,
+                    (canon, px) => MeasureTextSize(font, px, canon).X,
+                    minScale: 0.62f);
+
+            float lineGap = string.IsNullOrEmpty(subtitle) ? 0f : 3f;
+            float blockHeight = fittedTitlePx + lineGap + fittedSubPx;
+            float titleY = p0.Y + Math.Max(4f, (widgetHeight - blockHeight) * 0.5f);
+            float subY = titleY + fittedTitlePx + lineGap;
+
+            dl.PushClipRect(new Vector2(infoX, p0.Y + 2f), new Vector2(infoX + availInfoW, p1.Y - 2f), true);
             try
             {
-                dl.AddText(font, fontSize, new Vector2(infoX, titleY), ArgbToImU32(frame.PrimaryTextColorArgb), title);
+                dl.AddText(font, fittedTitlePx, new Vector2(infoX, titleY), ArgbToImU32(frame.PrimaryTextColorArgb), title);
                 if (!string.IsNullOrEmpty(subtitle))
                 {
-                    dl.AddText(font, subFontSize, new Vector2(infoX, subY), ArgbToImU32(frame.MutedTextColorArgb), subtitle);
+                    dl.AddText(font, fittedSubPx, new Vector2(infoX, subY), ArgbToImU32(frame.MutedTextColorArgb), subtitle);
                 }
             }
             finally
@@ -631,8 +722,7 @@ internal sealed class Dh5BuffBotUi : IDisposable
                 dl.PopClipRect();
             }
 
-            // Compact [Prep] or [Stop] button on the right
-            float prepX = infoX + infoColW + gap;
+            // Compact [Prep] or [Stop] button pinned cleanly inside right edge
             float prepBtnH = Math.Max(20f, fontSize + 8f);
             float prepBtnY = p0.Y + (widgetHeight - prepBtnH) * 0.5f;
             Vector2 prepMin = new(prepX, prepBtnY);
@@ -649,12 +739,17 @@ internal sealed class Dh5BuffBotUi : IDisposable
                 : ArgbToImU32(_palette.TextPrimaryArgb);
 
             dl.AddRectFilled(prepMin, prepMax, prepBg, 4f);
-            dl.AddText(
+            DrawFittedText(
+                dl,
                 font,
-                fontSize * 0.82f,
-                new Vector2(prepMin.X + 6f, prepMin.Y + (prepBtnH - fontSize * 0.82f) * 0.5f),
-                prepTextCol,
-                rightBtnLabel);
+                slotKey: "radial.prep",
+                text: rightBtnLabel,
+                baseFontSize: smallBtnFontSize,
+                boxMin: new Vector2(prepMin.X + 4f, prepMin.Y),
+                boxMax: new Vector2(prepMax.X - 4f, prepMax.Y),
+                color: prepTextCol,
+                alignX: 0.5f,
+                minScale: 0.65f);
 
             HandleHudInteraction(
                 p0,
@@ -700,13 +795,15 @@ internal sealed class Dh5BuffBotUi : IDisposable
         Vector2 vpSize,
         double normX,
         double normY,
-        bool editing)
+        bool editing,
+        double now)
     {
-        float chipHeight = Math.Clamp(fontSize + 15f, 28f, 42f);
+        float chipHeight = Math.Clamp(fontSize + 15f, 28f, 46f);
         float chipGap = 6f;
         float accentW = 3f;
         float padX = 8f;
         float slotW = (float)TabularMetrics.FixedCountdownSlotWidthPx(digitWidth, punctWidth);
+        float smallBtnFontSize = fontSize * 0.82f;
 
         bool seqActive = snapshot.CastSequence is { Active: true };
         string prepLabel = seqActive
@@ -714,19 +811,45 @@ internal sealed class Dh5BuffBotUi : IDisposable
             : (snapshot.PreFightArmed
                 ? string.Create(CultureInfo.InvariantCulture, $"Prep {snapshot.PreFightRemainingSeconds:0.0}s")
                 : "Prep");
-        string prepTemplate = seqActive ? "Stop" : (snapshot.PreFightArmed ? "Prep 999.9s" : "Prep");
-        float prepW = MeasureTextSize(font, fontSize * 0.85f, prepTemplate).X + 12f;
+        string prepTemplate = seqActive ? "Stop" : (snapshot.PreFightArmed ? "Prep 888.8s" : "Prep");
+        float prepW = MeasureTextSize(font, smallBtnFontSize, prepTemplate).X + 14f;
 
-        var chipWidths = new float[frame.Chips.Length];
-        float totalW = 0f;
-        for (int i = 0; i < frame.Chips.Length; i++)
+        int chipCount = frame.Chips.Length;
+        var chipWidths = new float[chipCount];
+        float chipsDesiredSum = 0f;
+        float minChipW = accentW + padX + 34f + 6f + slotW + padX;
+        for (int i = 0; i < chipCount; i++)
         {
-            float nameW = Math.Clamp(MeasureTextSize(font, fontSize, frame.Chips[i].Label).X, 36f, 140f);
+            string canonLabel = DynamicTextFitter.CanonicalizeDigits(frame.Chips[i].Label);
+            float nameW = Math.Clamp(MeasureTextSize(font, fontSize, canonLabel).X + 4f, 36f, 165f);
             chipWidths[i] = accentW + padX + nameW + 6f + slotW + padX;
-            totalW += chipWidths[i] + chipGap;
+            chipsDesiredSum += chipWidths[i];
         }
-        totalW += prepW;
-        totalW = Math.Clamp(totalW, 140f, Math.Min(920f, vpSize.X - 16f));
+
+        float gapsTotal = chipCount * chipGap;
+        float maxStripW = Math.Max(140f, Math.Min(920f, vpSize.X - 16f));
+        float rawTotalW = chipsDesiredSum + gapsTotal + prepW;
+
+        // If the strip would exceed viewport maxStripW, scale chip widths proportionally so [Prep] NEVER overflows p1.X!
+        if (rawTotalW > maxStripW && chipsDesiredSum > 0f)
+        {
+            float availForChips = Math.Max(minChipW, maxStripW - prepW - gapsTotal);
+            float ratio = availForChips / chipsDesiredSum;
+            float scaledSum = 0f;
+            for (int i = 0; i < chipCount; i++)
+            {
+                chipWidths[i] = Math.Max(minChipW, chipWidths[i] * ratio);
+                scaledSum += chipWidths[i];
+            }
+            rawTotalW = Math.Min(maxStripW, scaledSum + gapsTotal + prepW);
+        }
+
+        float totalW = _hudWidthSmoother.Update(
+            (int)HudDisplayStyle.ChipStrip,
+            rawTotalW,
+            minWidthPx: 140f,
+            maxWidthPx: maxStripW,
+            nowSeconds: now);
 
         var (winX, winY) = HudPresentation.ComputeWindowPosition(
             (int)Math.Round(vpPos.X),
@@ -763,17 +886,22 @@ internal sealed class Dh5BuffBotUi : IDisposable
             Vector2 p0 = ImGui.GetWindowPos();
             Vector2 p1 = p0 + size;
             float x = p0.X;
-            float textY = p0.Y + Math.Max(2f, (chipHeight - fontSize) * 0.5f);
+            float chipsRightLimit = p1.X - prepW - chipGap;
 
             string? clickedLeftBuffId = null;
             string? clickedRightBuffId = null;
 
-            for (int i = 0; i < frame.Chips.Length; i++)
+            for (int i = 0; i < chipCount; i++)
             {
                 var chip = frame.Chips[i];
                 float w = chipWidths[i];
-                if (x + w > p1.X - prepW - chipGap)
-                    break;
+                if (x + w > chipsRightLimit + 0.5f)
+                {
+                    float remaining = chipsRightLimit - x;
+                    if (remaining < minChipW * 0.75f)
+                        break;
+                    w = remaining;
+                }
 
                 Vector2 c0 = new(x, p0.Y);
                 Vector2 c1 = new(x + w, p0.Y + chipHeight);
@@ -786,19 +914,34 @@ internal sealed class Dh5BuffBotUi : IDisposable
                 dl.AddRect(c0, c1, editing ? ArgbToImU32(_palette.PrimaryArgb) : cBorder, 5f, chip.IsPrimary && frame.ShouldPulseBorder ? 1.8f : 1.0f, ImDrawFlags.None);
 
                 float nameX = c0.X + accentW + padX;
-                float nameW = Math.Max(0f, w - (accentW + padX + 6f + slotW + padX));
-                dl.PushClipRect(new Vector2(nameX, c0.Y), new Vector2(nameX + nameW, c1.Y), true);
-                try
-                {
-                    dl.AddText(font, fontSize, new Vector2(nameX, textY), ArgbToImU32(frame.PrimaryTextColorArgb), chip.Label);
-                }
-                finally
-                {
-                    dl.PopClipRect();
-                }
+                float timerRight = c1.X - padX;
+                float timerLeft = Math.Max(nameX + 20f, timerRight - slotW);
+                float nameW = Math.Max(16f, timerLeft - 6f - nameX);
+
+                DrawFittedText(
+                    dl,
+                    font,
+                    slotKey: string.Create(CultureInfo.InvariantCulture, $"strip.chip.{i}"),
+                    text: chip.Label,
+                    baseFontSize: fontSize,
+                    boxMin: new Vector2(nameX, c0.Y + 1f),
+                    boxMax: new Vector2(nameX + nameW, c1.Y - 1f),
+                    color: ArgbToImU32(frame.PrimaryTextColorArgb),
+                    alignX: 0f,
+                    minScale: 0.65f);
 
                 var slot = TabularMetrics.LayoutCountdownSlot(chip.TimerText, digitWidth, punctWidth);
-                dl.AddText(font, fontSize, new Vector2(nameX + nameW + 6f + (float)slot.RightAlignedOffsetPx, textY), ArgbToImU32(chip.AccentColorArgb), slot.Text);
+                DrawFittedText(
+                    dl,
+                    font,
+                    slotKey: string.Create(CultureInfo.InvariantCulture, $"strip.timer.{i}"),
+                    text: slot.Text,
+                    baseFontSize: fontSize,
+                    boxMin: new Vector2(timerLeft, c0.Y + 1f),
+                    boxMax: new Vector2(timerRight, c1.Y - 1f),
+                    color: ArgbToImU32(chip.AccentColorArgb),
+                    alignX: 1f,
+                    minScale: 0.65f);
 
                 if (!editing && !_hudDragging && IsMouseInRect(c0, c1))
                 {
@@ -811,8 +954,9 @@ internal sealed class Dh5BuffBotUi : IDisposable
                 x += w + chipGap;
             }
 
-            Vector2 prepMin = new(x, p0.Y + 2f);
-            Vector2 prepMax = new(Math.Min(p1.X, x + prepW), p0.Y + chipHeight - 2f);
+            float prepLeft = Math.Min(x, p1.X - prepW);
+            Vector2 prepMin = new(Math.Max(p0.X, prepLeft), p0.Y + 2f);
+            Vector2 prepMax = new(Math.Min(p1.X, prepMin.X + prepW), p0.Y + chipHeight - 2f);
             bool prepHovered = IsMouseInRect(prepMin, prepMax);
             uint prepBg = seqActive
                 ? ArgbToImU32(WithAlpha(_palette.EssentialAccentArgb, prepHovered ? 245 : 210))
@@ -823,7 +967,17 @@ internal sealed class Dh5BuffBotUi : IDisposable
                 ? ArgbToImU32(_palette.SurfaceBaseArgb)
                 : ArgbToImU32(_palette.TextPrimaryArgb);
             dl.AddRectFilled(prepMin, prepMax, prepBg, 4f);
-            dl.AddText(font, fontSize * 0.82f, new Vector2(prepMin.X + 7f, p0.Y + (chipHeight - fontSize * 0.82f) * 0.5f), prepTextCol, prepLabel);
+            DrawFittedText(
+                dl,
+                font,
+                slotKey: "strip.prep",
+                text: prepLabel,
+                baseFontSize: smallBtnFontSize,
+                boxMin: new Vector2(prepMin.X + 4f, prepMin.Y),
+                boxMax: new Vector2(prepMax.X - 4f, prepMax.Y),
+                color: prepTextCol,
+                alignX: 0.5f,
+                minScale: 0.65f);
 
             HandleHudInteraction(
                 p0,
@@ -1179,9 +1333,14 @@ internal sealed class Dh5BuffBotUi : IDisposable
                 ImGui.SameLine(0f, 8f);
                 ImGui.TextColored(ArgbToVec4(_palette.TextMutedArgb), $"[{def.FormatCastSource()}]");
 
+                var style = ImGui.GetStyle();
+                float framePad2 = style.FramePadding.X * 2f;
+                float comboArrowW = ImGui.GetFrameHeight();
+
                 ImGui.SameLine(0f, 8f);
                 int catIdx = (int)def.Category;
-                ImGui.PushItemWidth(100f);
+                float catComboW = Math.Max(96f, ImGui.CalcTextSize("Secondary").X + framePad2 + comboArrowW + 8f);
+                ImGui.PushItemWidth(catComboW);
                 try
                 {
                     if (ImGui.Combo("##cat", ref catIdx, CategoryShortLabels, CategoryShortLabels.Length))
@@ -1218,10 +1377,11 @@ internal sealed class Dh5BuffBotUi : IDisposable
                 }
 
                 int extendIdx = Math.Clamp((int)def.ExtendMode, 0, ExtendShortLabels.Length - 1);
+                float extComboW = Math.Max(58f, ImGui.CalcTextSize("Std").X + framePad2 + comboArrowW + 6f);
                 ImGui.BeginDisabled(extendDisabled);
                 try
                 {
-                    ImGui.PushItemWidth(58f);
+                    ImGui.PushItemWidth(extComboW);
                     try
                     {
                         if (ImGui.Combo("##ext", ref extendIdx, ExtendShortLabels, ExtendShortLabels.Length))
@@ -1241,7 +1401,8 @@ internal sealed class Dh5BuffBotUi : IDisposable
 
                 ImGui.SameLine(0f, 6f);
                 float animOverride = (float)def.CastAnimationOverrideSeconds;
-                ImGui.PushItemWidth(62f);
+                float animDragW = Math.Max(62f, ImGui.CalcTextSize("9.99s").X + framePad2 + 12f);
+                ImGui.PushItemWidth(animDragW);
                 try
                 {
                     if (ImGui.DragFloat("##anim", ref animOverride, 0.05f, 0.0f, 6.0f, animOverride <= 0.001f ? "Auto" : "%.2fs"))
@@ -1345,9 +1506,11 @@ internal sealed class Dh5BuffBotUi : IDisposable
         ImGui.TextColored(ArgbToVec4(_palette.TextMutedArgb), _engine.ActiveScanStatus);
 
         var candidates = _engine.GetActiveBuffCandidates();
+        float lineStep = ImGui.GetTextLineHeightWithSpacing();
+        float activeChildH = Math.Max(130f, lineStep * 6.5f);
         try
         {
-            if (ImGui.BeginChild("##ActiveBuffPicker", new Vector2(0f, 130f), ImGuiChildFlags.Borders))
+            if (ImGui.BeginChild("##ActiveBuffPicker", new Vector2(0f, activeChildH), ImGuiChildFlags.Borders))
             {
                 int shown = 0;
                 for (int i = 0; i < candidates.Length; i++)
@@ -1466,9 +1629,10 @@ internal sealed class Dh5BuffBotUi : IDisposable
             ArgbToVec4(_palette.TextMutedArgb),
             string.Create(CultureInfo.InvariantCulture, $"Showing {filtered.Length} of {allAbilities.Length} scanned abilities"));
 
+        float buildChildH = Math.Max(170f, lineStep * 8.5f);
         try
         {
-            if (ImGui.BeginChild("##BuffBuildPickerList", new Vector2(0f, 170f), ImGuiChildFlags.Borders))
+            if (ImGui.BeginChild("##BuffBuildPickerList", new Vector2(0f, buildChildH), ImGuiChildFlags.Borders))
             {
                 if (filtered.Length == 0)
                 {
@@ -1543,24 +1707,35 @@ internal sealed class Dh5BuffBotUi : IDisposable
         // Quick manual hotbar add
         ImGui.Spacing();
         ImGui.TextColored(ArgbToVec4(_palette.TextMutedArgb), "Manual Hotbar Add:");
-        ImGui.PushItemWidth(170f);
+        var addStyle = ImGui.GetStyle();
+        float addFramePad2 = addStyle.FramePadding.X * 2f;
+        float addComboArrow = ImGui.GetFrameHeight();
+        float barInputW = MathF.Ceiling(
+            ImGui.CalcTextSize("88").X
+            + (addComboArrow * 2f)
+            + (addStyle.ItemInnerSpacing.X * 2f)
+            + addFramePad2
+            + 14f);
+        float catInputW = Math.Max(100f, ImGui.CalcTextSize("Secondary").X + addFramePad2 + addComboArrow + 10f);
+
+        ImGui.PushItemWidth(Math.Max(170f, ImGui.CalcTextSize("Greater Liquid Courage").X + addFramePad2 + 12f));
         try { ImGui.InputTextWithHint("##ManualName", "Buff name...", ref _manualName, 80u); }
         finally { ImGui.PopItemWidth(); }
 
         ImGui.SameLine(0f, 6f);
-        ImGui.PushItemWidth(75f);
+        ImGui.PushItemWidth(barInputW);
         try { ImGui.InputInt("Bar##ManualBar", ref _manualHotbar); }
         finally { ImGui.PopItemWidth(); }
         _manualHotbar = Math.Clamp(_manualHotbar, 1, 20);
 
         ImGui.SameLine(0f, 6f);
-        ImGui.PushItemWidth(75f);
+        ImGui.PushItemWidth(barInputW);
         try { ImGui.InputInt("Slot##ManualSlot", ref _manualSlot); }
         finally { ImGui.PopItemWidth(); }
         _manualSlot = Math.Clamp(_manualSlot, 1, 10);
 
         ImGui.SameLine(0f, 6f);
-        ImGui.PushItemWidth(100f);
+        ImGui.PushItemWidth(catInputW);
         try { ImGui.Combo("##ManualCat", ref _manualCategoryIndex, CategoryShortLabels, CategoryShortLabels.Length); }
         finally { ImGui.PopItemWidth(); }
 
@@ -1880,28 +2055,39 @@ internal sealed class Dh5BuffBotUi : IDisposable
 
     private void RenderHotkeysCommandsTab(Settings settings)
     {
-        ImGui.TextColored(
-            ArgbToVec4(_palette.TextMutedArgb),
-            "By default, primary hotkeys cast the full queue sequentially one after another (press again or move/press any key to stop). Disable Single-Button Cast All in Micro-HUD & Behavior for 1-buff-per-tap. Press Esc to cancel or Backspace to unbind.");
+        ImGui.PushStyleColor(ImGuiCol.Text, ArgbToVec4(_palette.TextMutedArgb));
+        try
+        {
+            ImGui.TextWrapped(
+                "By default, primary hotkeys cast the full queue sequentially one after another (press again or move/press any key to stop). Disable Single-Button Cast All in Micro-HUD & Behavior for 1-buff-per-tap. Press Esc to cancel or Backspace to unbind.");
+        }
+        finally
+        {
+            ImGui.PopStyleColor();
+        }
         if (!string.IsNullOrEmpty(_hotkeyFeedback))
             ImGui.TextColored(ArgbToVec4(_palette.PrimaryArgb), _hotkeyFeedback);
 
         ImGui.Spacing();
 
-        RenderHotkeyRow(0, "Cast Next (Unified Queue)", settings.CastNextUnifiedHotkey, settings, (s, b) => s.CastNextUnifiedHotkey = b);
-        RenderHotkeyRow(1, "Cast Next Core (Essential)", settings.CastNextEssentialHotkey, settings, (s, b) => s.CastNextEssentialHotkey = b);
-        RenderHotkeyRow(2, "Cast Next Secondary (Optional)", settings.CastNextOptionalHotkey, settings, (s, b) => s.CastNextOptionalHotkey = b);
-        RenderHotkeyRow(3, "Cast Next Pre-Fight (Arms Window)", settings.CastNextPreFightHotkey, settings, (s, b) => s.CastNextPreFightHotkey = b);
-        RenderHotkeyRow(4, "Snooze Current Queued Buff", settings.SnoozeCurrentHotkey, settings, (s, b) => s.SnoozeCurrentHotkey = b);
-        RenderHotkeyRow(5, "Toggle Buff Bot ON/OFF", settings.TogglePluginHotkey, settings, (s, b) => s.TogglePluginHotkey = b);
+        float labelColWidth = Math.Max(
+            260f,
+            ImGui.CalcTextSize("Cast Next Pre-Fight (Arms Window)").X + ImGui.GetStyle().ItemSpacing.X * 2f + 12f);
+
+        RenderHotkeyRow(0, "Cast Next (Unified Queue)", settings.CastNextUnifiedHotkey, settings, labelColWidth, (s, b) => s.CastNextUnifiedHotkey = b);
+        RenderHotkeyRow(1, "Cast Next Core (Essential)", settings.CastNextEssentialHotkey, settings, labelColWidth, (s, b) => s.CastNextEssentialHotkey = b);
+        RenderHotkeyRow(2, "Cast Next Secondary (Optional)", settings.CastNextOptionalHotkey, settings, labelColWidth, (s, b) => s.CastNextOptionalHotkey = b);
+        RenderHotkeyRow(3, "Cast Next Pre-Fight (Arms Window)", settings.CastNextPreFightHotkey, settings, labelColWidth, (s, b) => s.CastNextPreFightHotkey = b);
+        RenderHotkeyRow(4, "Snooze Current Queued Buff", settings.SnoozeCurrentHotkey, settings, labelColWidth, (s, b) => s.SnoozeCurrentHotkey = b);
+        RenderHotkeyRow(5, "Toggle Buff Bot ON/OFF", settings.TogglePluginHotkey, settings, labelColWidth, (s, b) => s.TogglePluginHotkey = b);
 
         ImGui.Spacing();
         ImGui.TextColored(ArgbToVec4(_palette.PrimaryArgb), "Paced Cast All / Cast Category Hotkeys");
-        RenderHotkeyRow(6, "Cast All (Unified Queue)", settings.CastAllHotkey, settings, (s, b) => s.CastAllHotkey = b);
-        RenderHotkeyRow(7, "Cast All Core (Essential)", settings.CastAllEssentialHotkey, settings, (s, b) => s.CastAllEssentialHotkey = b);
-        RenderHotkeyRow(8, "Cast All Secondary (Optional)", settings.CastAllOptionalHotkey, settings, (s, b) => s.CastAllOptionalHotkey = b);
-        RenderHotkeyRow(9, "Cast All Pre-Fight (Arms Window)", settings.CastAllPreFightHotkey, settings, (s, b) => s.CastAllPreFightHotkey = b);
-        RenderHotkeyRow(10, "Cancel Active Cast All", settings.CancelCastAllHotkey, settings, (s, b) => s.CancelCastAllHotkey = b);
+        RenderHotkeyRow(6, "Cast All (Unified Queue)", settings.CastAllHotkey, settings, labelColWidth, (s, b) => s.CastAllHotkey = b);
+        RenderHotkeyRow(7, "Cast All Core (Essential)", settings.CastAllEssentialHotkey, settings, labelColWidth, (s, b) => s.CastAllEssentialHotkey = b);
+        RenderHotkeyRow(8, "Cast All Secondary (Optional)", settings.CastAllOptionalHotkey, settings, labelColWidth, (s, b) => s.CastAllOptionalHotkey = b);
+        RenderHotkeyRow(9, "Cast All Pre-Fight (Arms Window)", settings.CastAllPreFightHotkey, settings, labelColWidth, (s, b) => s.CastAllPreFightHotkey = b);
+        RenderHotkeyRow(10, "Cancel Active Cast All", settings.CancelCastAllHotkey, settings, labelColWidth, (s, b) => s.CancelCastAllHotkey = b);
 
         ImGui.Spacing();
         ImGui.Separator();
@@ -1932,6 +2118,7 @@ internal sealed class Dh5BuffBotUi : IDisposable
         string label,
         HotkeyBinding current,
         Settings settings,
+        float labelColWidth,
         Action<Settings, HotkeyBinding> applyBinding)
     {
         bool recording = _recordingHotkeyIndex == index;
@@ -1940,10 +2127,13 @@ internal sealed class Dh5BuffBotUi : IDisposable
         {
             ImGui.AlignTextToFramePadding();
             ImGui.Text(label);
-            ImGui.SameLine(260f);
+            ImGui.SameLine(labelColWidth);
 
             string btnText = recording ? "Press key chord... (Esc)" : current.Format();
-            if (ImGui.Button(btnText, new Vector2(180f, 0f)))
+            float framePad2 = ImGui.GetStyle().FramePadding.X * 2f;
+            float minBtnW = ImGui.CalcTextSize("Press key chord... (Esc)").X + framePad2 + 12f;
+            float btnW = Math.Max(minBtnW, ImGui.CalcTextSize(btnText).X + framePad2 + 12f);
+            if (ImGui.Button(btnText, new Vector2(btnW, 0f)))
             {
                 _recordingHotkeyIndex = recording ? -1 : index;
                 _hotkeyFeedback = "";
@@ -2078,6 +2268,47 @@ internal sealed class Dh5BuffBotUi : IDisposable
         return 16;
     }
 
+    private void DrawFittedText(
+        ImDrawListPtr dl,
+        ImFontPtr font,
+        string slotKey,
+        string text,
+        float baseFontSize,
+        Vector2 boxMin,
+        Vector2 boxMax,
+        uint color,
+        float alignX = 0f,
+        float minScale = DynamicTextFitter.DefaultMinScale)
+    {
+        if (string.IsNullOrEmpty(text))
+            return;
+
+        float availW = Math.Max(1f, boxMax.X - boxMin.X);
+        float availH = Math.Max(1f, boxMax.Y - boxMin.Y);
+        float fittedPx = _textFitter.FitFontSize(
+            slotKey,
+            text,
+            baseFontSize,
+            availW,
+            (canon, px) => MeasureTextSize(font, px, canon).X,
+            minScale: minScale);
+
+        Vector2 measured = MeasureTextSize(font, fittedPx, text);
+        float clampedAlign = Math.Clamp(alignX, 0f, 1f);
+        float x = boxMin.X + Math.Max(0f, (availW - measured.X) * clampedAlign);
+        float y = boxMin.Y + Math.Max(0f, (availH - measured.Y) * 0.5f);
+
+        dl.PushClipRect(boxMin, boxMax, true);
+        try
+        {
+            dl.AddText(font, fittedPx, new Vector2(x, y), color, text);
+        }
+        finally
+        {
+            dl.PopClipRect();
+        }
+    }
+
     private static float MeasureDigitWidth(ImFontPtr font, float pixelSize)
     {
         float maxW = 0f;
@@ -2089,17 +2320,13 @@ internal sealed class Dh5BuffBotUi : IDisposable
         return maxW > 0f ? maxW : pixelSize * 0.58f;
     }
 
+    // Exact 1:1 Dear ImGui 1.92 measurement matching dl.AddText(font, pixelSize, ...):
+    // font.CalcTextSizeA evaluates at raw pixelSize without PushFont's FontScaleMain * FontScaleDpi multiplier!
     private static Vector2 MeasureTextSize(ImFontPtr font, float pixelSize, string text)
     {
-        ImGui.PushFont(font, pixelSize);
-        try
-        {
-            return ImGui.CalcTextSize(text);
-        }
-        finally
-        {
-            ImGui.PopFont();
-        }
+        if (string.IsNullOrEmpty(text))
+            return new Vector2(0f, pixelSize);
+        return font.CalcTextSizeA(pixelSize, float.MaxValue, 0f, text);
     }
 
     private static bool IsMouseInRect(Vector2 min, Vector2 max)

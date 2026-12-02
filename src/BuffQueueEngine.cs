@@ -628,13 +628,26 @@ public sealed class BuffQueueEngine
                 ResolvedBuffActionMeta? meta = null;
                 actionMetadata?.TryGetValue(def.Id, out meta);
 
-                bool hasMatch = BuffEffectMatcher.TryMatchActiveEffect(def, activeEffects, out var matched);
+                bool hasMatch = BuffEffectMatcher.TryMatchActiveEffect(def, activeEffects, out var matched, meta);
                 double? remSeconds = hasMatch ? NormalizeNullableSeconds(matched!.RemainingSeconds) : null;
                 double? durSeconds = hasMatch ? NormalizeNullableSeconds(matched!.DurationSeconds) : null;
                 bool isPermanent = hasMatch && matched!.IsPermanent;
                 bool isPaused = hasMatch && matched!.IsPaused;
                 int ablative = hasMatch ? Math.Max(0, matched!.AblativeReduction) : 0;
                 string matchedName = hasMatch ? (matched!.Name ?? "") : "";
+
+                // Protect active toggles/stances/imbues/shrouds/Epic Destiny mantles (0x10001D47 on selfEntity):
+                // recasting an already-ON toggle turns it OFF, so treat it as Active (Permanent)!
+                if (!hasMatch && meta is { IsToggleActiveOnEntity: true })
+                {
+                    hasMatch = true;
+                    remSeconds = null;
+                    durSeconds = null;
+                    isPermanent = true;
+                    isPaused = false;
+                    ablative = 0;
+                    matchedName = def.DisplayName;
+                }
 
                 if (hasMatch)
                 {

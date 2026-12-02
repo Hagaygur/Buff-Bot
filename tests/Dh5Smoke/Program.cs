@@ -42,6 +42,8 @@ internal static class Program
     private const uint ActionIsHarmfulPropertyId = 0x1000275Cu;
     private const uint ActionSpCostPropertyId = 0x10003BE4u;
     private const uint ActionCooldownTimer1PropertyId = 0x10001DCAu;
+    private const uint ActionCooldownTimer2PropertyId = 0x10001DC6u;
+    private const uint ActionCooldownTimer3PropertyId = 0x10001DC7u;
     private const uint ActionCooldownDuration1PropertyId = 0x10001DCBu;
     private const uint FeatActivationCounterNamePropertyId = 0x10002253u;
     private const uint GrantedFeatArrayPropertyId = 0x10001510u;
@@ -1660,6 +1662,668 @@ internal static class Program
         await (Task)tickOnce.Invoke(engine, null)!;
         Assert((bool)charHasExtendProp.GetValue(engine)!, "Ori has CharacterHasExtend == true prior to character swap");
 
+        // --- K4. v1.2.0: Zero Per-Tick GetActiveEffects() Polling, Bounded Weenie Cache, Pure Event Lifecycle & OnHotbarChange ---
+        {
+            const int stoneskinEffectDid = 0x7700AA01;
+            mock.WeenieProps[unchecked((uint)stoneskinEffectDid)] = new MockWeenieProps
+            {
+                EffectName = "Stoneskin",
+                IsGuildBuff = false
+            };
+
+            // Add Stoneskin to watched buffs & settle 1 tick so we measure steady-state ticks cleanly
+            object sZeroPoll = readSettings.Invoke(engine, null)!;
+            Array zpBuffs = Array.CreateInstance(buffDefType, 2);
+            zpBuffs.SetValue(MakeBuff("death-ward", "Death Ward", 0, 1, 1, 0u), 0);
+            zpBuffs.SetValue(MakeBuff("stoneskin", "Stoneskin", 0, 1, 2, 0u, effDids: [stoneskinEffectDid]), 1);
+            settingsType.GetProperty("Buffs")!.SetValue(sZeroPoll, zpBuffs);
+            settingsType.GetProperty("EarlyRefreshSeconds")!.SetValue(sZeroPoll, 12.0);
+            settingsType.GetProperty("GlobalCooldownFloorSeconds")!.SetValue(sZeroPoll, 0.0);
+            settingsType.GetProperty("CastAnimationDelaySeconds")!.SetValue(sZeroPoll, 0.0);
+            saveSettings.Invoke(engine, [sZeroPoll]);
+            await (Task)tickOnce.Invoke(engine, null)!;
+
+            int activeCallsBefore = mock.GetActiveEffectsCallCount;
+            int hotbarCallsBefore = mock.GetHotbarMapCallCount;
+            mock.WeeniePropCallCounts.Remove(unchecked((uint)stoneskinEffectDid));
+
+            // 1. Express Stoneskin (60s duration, AblativeReduction = 150) via OnEffectExpress
+            clockOffsetProp.SetValue(engine, 200.0);
+            await mock.RaiseEffectExpressAsync(301, stoneskinEffectDid, 60f, ablativeReduction: 150);
+            object stExpressed = GetStatusById(getHud.Invoke(engine, null)!, "stoneskin");
+            Assert(stExpressed.GetType().GetProperty("State")!.GetValue(stExpressed)!.ToString() == "Active", "OnEffectExpress marks Stoneskin Active");
+            Assert((int)stExpressed.GetType().GetProperty("AblativeReduction")!.GetValue(stExpressed)! == 150, "OnEffectExpress captures AblativeReduction=150");
+            Assert(mock.WeeniePropCallCounts.GetValueOrDefault(unchecked((uint)stoneskinEffectDid)) == 1,
+                "First OnEffectExpress reads GetWeenieProperties(effectDid) exactly once");
+
+            // 2. Run 16 consecutive idle ticks across 50s -> countdown projects purely in memory to Expiring (10s <= 12s) with 0 GetActiveEffects & 0 GetHotbarMap calls!
+            for (int tick = 1; tick <= 16; tick++)
+            {
+                clockOffsetProp.SetValue(engine, 200.0 + tick * (50.0 / 16.0));
+                await (Task)tickOnce.Invoke(engine, null)!;
+            }
+            Assert(mock.GetActiveEffectsCallCount == activeCallsBefore,
+                $"Zero GetActiveEffects() calls allowed across 16 idle ticks (delta={mock.GetActiveEffectsCallCount - activeCallsBefore})");
+            Assert(mock.GetHotbarMapCallCount == hotbarCallsBefore,
+                $"Zero GetHotbarMap() calls allowed across 16 steady-state ticks without OnHotbarChange (delta={mock.GetHotbarMapCallCount - hotbarCallsBefore})");
+            object stExpiring = GetStatusById(getHud.Invoke(engine, null)!, "stoneskin");
+            Assert(stExpiring.GetType().GetProperty("State")!.GetValue(stExpiring)!.ToString() == "Expiring",
+                "In-memory countdown projection transitions Stoneskin Active -> Expiring with 0 GetActiveEffects() calls");
+
+            // 3. OnEffectUpdateDuration (pause holds remaining across +20s; unpause resumes) + OnEffectAblativeUse
+            clockOffsetProp.SetValue(engine, 260.0);
+            await mock.RaiseEffectUpdateDurationAsync(301, remainingSeconds: 30, originalDuration: 60f, isPaused: true);
+            clockOffsetProp.SetValue(engine, 280.0); // +20s while paused -> must stay 30s Active!
+            await (Task)tickOnce.Invoke(engine, null)!;
+            object stPaused = GetStatusById(getHud.Invoke(engine, null)!, "stoneskin");
+            Assert((bool)stPaused.GetType().GetProperty("IsPaused")!.GetValue(stPaused)!, "OnEffectUpdateDuration sets IsPaused=true");
+            Assert(Math.Abs(((double?)stPaused.GetType().GetProperty("RemainingSeconds")!.GetValue(stPaused)!)!.Value - 30.0) < 0.25,
+                "Paused effect holds remaining seconds across +20s");
+
+            await mock.RaiseEffectAblativeUseAsync(301, damageAmount: 60);
+            object stAbl1 = GetStatusById(getHud.Invoke(engine, null)!, "stoneskin");
+            Assert((int)stAbl1.GetType().GetProperty("AblativeReduction")!.GetValue(stAbl1)! == 90,
+                "OnEffectAblativeUse(60) reduces AblativeReduction 150 -> 90");
+            await mock.RaiseEffectAblativeUseAsync(301, damageAmount: 200);
+            object stAbl2 = GetStatusById(getHud.Invoke(engine, null)!, "stoneskin");
+            Assert((int)stAbl2.GetType().GetProperty("AblativeReduction")!.GetValue(stAbl2)! == 0,
+                "OnEffectAblativeUse floors AblativeReduction at 0");
+
+            // Unpause and re-express same EffectDid -> GetWeenieProperties call count stays 1 (cached!)
+            await mock.RaiseEffectUpdateDurationAsync(301, remainingSeconds: 25, originalDuration: 60f, isPaused: false);
+            await mock.RaiseEffectExpressAsync(301, stoneskinEffectDid, 60f, ablativeReduction: 120);
+            Assert(mock.WeeniePropCallCounts.GetValueOrDefault(unchecked((uint)stoneskinEffectDid)) == 1,
+                $"Repeated OnEffectExpress/Duration/ticks must NOT re-call GetWeenieProperties for cached EffectDid (count={mock.WeeniePropCallCounts.GetValueOrDefault(unchecked((uint)stoneskinEffectDid))})");
+
+            // 4. OnEffectSuppress transitions Stoneskin -> Missing with 0 GetActiveEffects() calls
+            await mock.RaiseEffectSuppressAsync(301);
+            object stSuppressed = GetStatusById(getHud.Invoke(engine, null)!, "stoneskin");
+            Assert(stSuppressed.GetType().GetProperty("State")!.GetValue(stSuppressed)!.ToString() == "Missing",
+                "OnEffectSuppress transitions Stoneskin -> Missing");
+            Assert(mock.GetActiveEffectsCallCount == activeCallsBefore,
+                "Full event lifecycle (Express -> Project -> Pause -> Ablative -> Suppress) used 0 GetActiveEffects() calls");
+
+            // 5. Active CastSequence (100ms cadence) across 6 ticks also does 0 GetActiveEffects() calls!
+            await mock.InvokeChatCommandAsync("bb", "castall");
+            for (int tick = 1; tick <= 6; tick++)
+            {
+                clockOffsetProp.SetValue(engine, 280.0 + tick * 0.1);
+                await (Task)tickOnce.Invoke(engine, null)!;
+            }
+            await mock.InvokeChatCommandAsync("bb", "stop");
+            Assert(mock.GetActiveEffectsCallCount == activeCallsBefore,
+                "Active CastSequence ticks must make 0 GetActiveEffects() calls");
+
+            // 6. OnHotbarChange triggers exactly 1 GetHotbarMap() refresh on the next tick!
+            int hbBeforeEvent = mock.GetHotbarMapCallCount;
+            await mock.RaiseHotbarChangeAsync(0u, 0u);
+            await (Task)tickOnce.Invoke(engine, null)!;
+            Assert(mock.GetHotbarMapCallCount == hbBeforeEvent + 1,
+                $"OnHotbarChange must trigger exactly 1 GetHotbarMap() refresh (delta={mock.GetHotbarMapCallCount - hbBeforeEvent})");
+            await (Task)tickOnce.Invoke(engine, null)!;
+            Assert(mock.GetHotbarMapCallCount == hbBeforeEvent + 1,
+                "Subsequent tick after OnHotbarChange must NOT re-poll GetHotbarMap()");
+
+            Pass("v1.2.0 DH 5 zero per-tick GetActiveEffects() polling (16 idle + 6 sequence ticks), bounded static weenie cache (1 read/DID), full event lifecycle & OnHotbarChange");
+        }
+
+        // --- K5. v1.2.0: Full DH5 Per-Spell Cooldown Spec (Sections 1-5), CastBuffById Gate & Priority Retry ---
+        {
+            MethodInfo castById = engineType.GetMethod("CastBuffById", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+            // Section 1a: Watch-out — GetUInt32PropertyValue == null & GetInt32PropertyValue == null, ONLY GetProperty<IUInt32Property> returns timers,
+            // AND non-uint property throwing InvalidCastException on GetProperty<IUInt32Property> is handled safely!
+            const uint watchOutSpellDid = 0x70055001u;
+            const uint watchOutTimer1 = 0x10001F2Cu;
+            const uint watchOutTimer2 = 0x10001DCEu;
+            const uint watchOutTimer3 = 0x10001DCFu;
+            mock.WeenieProps[watchOutSpellDid] = new MockWeenieProps
+            {
+                Name = "WatchOut Haste",
+                IsActive = true,
+                CooldownTimer1 = watchOutTimer1,
+                CooldownTimer2 = watchOutTimer2,
+                CooldownTimer3 = watchOutTimer3,
+                CooldownDuration1 = 12.0,
+                ExposeTimersOnlyViaGenericGetProperty = true,
+                ThrowInvalidCastOnGenericGetProperty = true
+            };
+            object watchMeta = resolveMeta.Invoke(engine, [watchOutSpellDid])!;
+            uint[] watchTimers = (uint[])watchMeta.GetType().GetProperty("CooldownTimerPropIds")!.GetValue(watchMeta)!;
+            Assert(watchTimers.Length == 3 && watchTimers[0] == watchOutTimer1 && watchTimers[1] == watchOutTimer2 && watchTimers[2] == watchOutTimer3,
+                $"Section 1 watch-out must resolve all 3 timers via GetProperty<IUInt32Property> even when GetUInt32PropertyValue==null (got {watchTimers.Length})");
+            Assert(!(bool)watchMeta.GetType().GetProperty("MetadataReadFailed")!.GetValue(watchMeta)!,
+                "InvalidCastException on non-uint properties must not fail metadata resolution");
+
+            // Section 1b: Item Hotbar Shortcut (ShortcutType == 2, ItemIid != 0) precedence:
+            // Item (0x10001AE9) -> Item's Spell_Master (0x100011CB) -> Base!
+            const uint clickyItemDid = 0x70066001u;
+            const uint clickyActionDid = 0x70066002u;
+            const uint clickySpellMasterDid = 0x70066003u;
+            const uint itemTimer1 = 0x1000A001u;   // float on character
+            const uint masterTimer2 = 0x1000A002u; // double on character
+            const uint baseTimer3 = 0x1000A003u;   // int on character
+            mock.WeenieProps[clickyItemDid] = new MockWeenieProps
+            {
+                Name = "Clicky of Shield",
+                UsageActionDid = clickyActionDid,
+                CooldownTimer1 = 0x1000BAD1u, // MUST be overridden by Item Action (0x10001AE9)!
+                CooldownTimer2 = 0x1000BAD2u, // MUST be overridden by Item Action's Spell_Master!
+                CooldownTimer3 = baseTimer3,  // Fallback from Base since neither Action nor Spell_Master sets Timer3!
+                SpellMetamagicFlags = 0xB1,
+                IsActive = true
+            };
+            mock.WeenieProps[clickyActionDid] = new MockWeenieProps
+            {
+                Name = "Clicky Shield Action",
+                SpellMasterDid = clickySpellMasterDid,
+                CooldownTimer1 = itemTimer1,  // Wins Timer1!
+                CooldownDuration1 = 30.0,     // KnownCooldownSeconds MUST NOT block readiness when server timers are ready!
+                IsActive = true
+            };
+            mock.WeenieProps[clickySpellMasterDid] = new MockWeenieProps
+            {
+                Name = "Shield Master",
+                CooldownTimer1 = 0x1000BAD3u, // Loses to Item Action's Timer1!
+                CooldownTimer2 = masterTimer2 // Wins Timer2!
+            };
+
+            object clickyMeta = resolveMeta.Invoke(engine, [clickyItemDid])!;
+            uint[] clickyTimers = (uint[])clickyMeta.GetType().GetProperty("CooldownTimerPropIds")!.GetValue(clickyMeta)!;
+            Assert(clickyTimers.Length == 3 && clickyTimers[0] == itemTimer1 && clickyTimers[1] == masterTimer2 && clickyTimers[2] == baseTimer3,
+                $"Precedence Item->ItemSpellMaster->Base must resolve [0x{itemTimer1:X}, 0x{masterTimer2:X}, 0x{baseTimer3:X}], got [{string.Join(", ", clickyTimers.Select(x => $"0x{x:X}"))}]");
+
+            // Place item clicky on Bar 1 Slot 5 (bar=0, slot=4) with ShortcutType=2 & non-zero ItemIid!
+            mock.HotbarSlots.RemoveAll(s => s.Bar == 0u && s.Slot == 4u);
+            mock.HotbarSlots.Add(new MockHotbarSlot
+            {
+                Bar = 0u,
+                Slot = 4u,
+                ShortcutType = 2u,
+                ReferenceDid = clickyItemDid,
+                ItemIid = 0x99998888UL,
+                MetamagicsOn = 0x0000,
+                MetamagicsOff = 0x0000
+            });
+            await mock.RaiseHotbarChangeAsync(0u, 4u);
+
+            // Configure 3 buffs: clicky on Bar 1 Slot 5 (Enabled, ExtendMode=AlwaysOn to prove ItemIid!=0 NEVER calls SetHotbarShortcut!),
+            // disabled buff with timer (to prove Section 2 hydrates disabled cast-configured buffs too!),
+            // and empty hotbar slot Bar 2 Slot 10 (unmapped -> CooldownUnreadable!).
+            const uint disabledSpellDid = 0x70066010u;
+            const uint disabledTimer1 = 0x1000A010u;
+            mock.WeenieProps[disabledSpellDid] = new MockWeenieProps
+            {
+                Name = "Disabled Heroism",
+                IsActive = true,
+                CooldownTimer1 = disabledTimer1
+            };
+            object sCd = readSettings.Invoke(engine, null)!;
+            Array cdBuffs = Array.CreateInstance(buffDefType, 3);
+            cdBuffs.SetValue(MakeBuff("clicky-shield", "Clicky of Shield", 0, 1, 5, 0u, extendMode: 1), 0);
+            object disabledDef = Activator.CreateInstance(buffDefType, ["disabled-hero", "Disabled Heroism", Enum.ToObject(buffCatType, 1), 0, 0, disabledSpellDid, null, 0.0, 0.0, false, 0.0, extStd])!;
+            cdBuffs.SetValue(disabledDef, 1);
+            cdBuffs.SetValue(MakeBuff("empty-slot", "Empty Slot", 0, 2, 10, 0u), 2);
+            settingsType.GetProperty("Buffs")!.SetValue(sCd, cdBuffs);
+            settingsType.GetProperty("GlobalCooldownFloorSeconds")!.SetValue(sCd, 0.0);
+            settingsType.GetProperty("CastAnimationDelaySeconds")!.SetValue(sCd, 0.0);
+            saveSettings.Invoke(engine, [sCd]);
+
+            // Section 2 + 3: Hydrate float (itemTimer1), double (masterTimer2), and int (baseTimer3) in server time!
+            mock.ServerTimestamp = 10000.0;
+            mock.EntityDoubleProps.Clear();
+            mock.EntityFloatProps.Clear();
+            mock.EntityInt32Props.Clear();
+            mock.EntityCorruptTimerProps.Clear();
+            mock.EntityInt32Props[FeatMetamagicExtendPropId] = 1;
+            mock.EntityFloatProps[itemTimer1] = 10005.0f;    // +5s (float)
+            mock.EntityDoubleProps[masterTimer2] = 10012.5;  // +12.5s (double -> max!)
+            mock.EntityInt32Props[baseTimer3] = 10008;       // +8s (int)
+            mock.HydrationHistory.Clear();
+            clockOffsetProp.SetValue(engine, 300.0);
+            await (Task)tickOnce.Invoke(engine, null)!;
+
+            // Verify Section 2 hydrated BOTH enabled clicky timers AND disabled buff timer!
+            uint[] hydratedAll = mock.HydrationHistory.Last();
+            Assert(hydratedAll.Contains(itemTimer1) && hydratedAll.Contains(masterTimer2) && hydratedAll.Contains(baseTimer3),
+                "Wave 2 must hydrate all 3 resolved timers for Item hotbar shortcut (ShortcutType==2, ItemIid!=0)");
+            Assert(hydratedAll.Contains(disabledTimer1),
+                "Section 2: Wave 2 must hydrate timers of disabled cast-configured buffs too");
+
+            object snapCd = getHud.Invoke(engine, null)!;
+            object clickySt = GetStatusById(snapCd, "clicky-shield");
+            Assert(clickySt.GetType().GetProperty("Readiness")!.GetValue(clickySt)!.ToString() == "OnCooldown",
+                "Item clicky with float/double/int future timers must be OnCooldown");
+            double clickyRem = (double)clickySt.GetType().GetProperty("CooldownRemainingSeconds")!.GetValue(clickySt)!;
+            Assert(Math.Abs(clickyRem - 12.5) < 0.2, $"max(5.0f, 12.5d, 8i) must be ~12.5s, got {clickyRem}");
+
+            // Empty/unmapped hotbar slot MUST be CooldownUnreadable (never Ready!)
+            object emptySt = GetStatusById(snapCd, "empty-slot");
+            Assert(emptySt.GetType().GetProperty("Readiness")!.GetValue(emptySt)!.ToString() == "CooldownUnreadable",
+                "Unmapped hotbar slot must be CooldownUnreadable, never Ready");
+
+            // CastBuffById refuses when OnCooldown AND refuses when CooldownUnreadable!
+            mock.HotbarInvokes.Clear();
+            object castOnCd = castById.Invoke(engine, ["clicky-shield"])!;
+            Assert(!(bool)castOnCd.GetType().GetField("Item1")!.GetValue(castOnCd)!, "CastBuffById must refuse when OnCooldown");
+            object castUnreadable = castById.Invoke(engine, ["empty-slot"])!;
+            Assert(!(bool)castUnreadable.GetType().GetField("Item1")!.GetValue(castUnreadable)!, "CastBuffById must refuse when CooldownUnreadable");
+            Assert(mock.HotbarInvokes.Count == 0, "Refused CastBuffById must dispatch 0 hotbar invokes");
+
+            // CastBuffById SUCCEEDS on hydrated disabled cast-configured buff (disabledTimer1 is NotOnCharacter after hydration -> Ready!)
+            mock.ActionInvokes.Clear();
+            object castDisabledOk = castById.Invoke(engine, ["disabled-hero"])!;
+            Assert((bool)castDisabledOk.GetType().GetField("Item1")!.GetValue(castDisabledOk)!,
+                "Manual CastBuffById succeeds on disabled cast-configured buff once hydrated as NotOnCharacter");
+
+            // Corrupt non-numeric property on timer slot -> ReadFailed -> CooldownUnreadable!
+            mock.EntityFloatProps.Clear();
+            mock.EntityDoubleProps.Clear();
+            mock.EntityInt32Props.Remove(baseTimer3);
+            mock.EntityCorruptTimerProps.Add(itemTimer1);
+            clockOffsetProp.SetValue(engine, 305.0);
+            await (Task)tickOnce.Invoke(engine, null)!;
+            Assert(GetStatusById(getHud.Invoke(engine, null)!, "clicky-shield").GetType().GetProperty("Readiness")!.GetValue(GetStatusById(getHud.Invoke(engine, null)!, "clicky-shield"))!.ToString() == "CooldownUnreadable",
+                "Corrupt/non-numeric timer property must mark CooldownUnreadable, never Ready");
+
+            // Failed UpdateProperties hydration -> ReadFailed -> CooldownUnreadable!
+            mock.EntityCorruptTimerProps.Clear();
+            mock.FailNextHydration = true;
+            clockOffsetProp.SetValue(engine, 306.0);
+            await (Task)tickOnce.Invoke(engine, null)!;
+            Assert(GetStatusById(getHud.Invoke(engine, null)!, "clicky-shield").GetType().GetProperty("Readiness")!.GetValue(GetStatusById(getHud.Invoke(engine, null)!, "clicky-shield"))!.ToString() == "CooldownUnreadable",
+                "Failed UpdateProperties hydration must mark CooldownUnreadable, never Ready");
+
+            // All 3 timers expired/NotOnCharacter after successful hydration -> Ready! CastBuffById succeeds AND NEVER calls SetHotbarShortcut on ItemIid!=0!
+            mock.ServerTimestamp = 10020.0;
+            mock.EntityFloatProps[itemTimer1] = 10020.04f; // <= 0.05s epsilon -> ready!
+            mock.SetHotbarShortcutCalls.Clear();
+            mock.HotbarInvokes.Clear();
+            clockOffsetProp.SetValue(engine, 307.0);
+            await (Task)tickOnce.Invoke(engine, null)!;
+            Assert(GetStatusById(getHud.Invoke(engine, null)!, "clicky-shield").GetType().GetProperty("Readiness")!.GetValue(GetStatusById(getHud.Invoke(engine, null)!, "clicky-shield"))!.ToString() == "Ready",
+                "Timer within <= 0.05s epsilon + NotOnCharacter evaluates Ready");
+            object castClickyOk = castById.Invoke(engine, ["clicky-shield"])!;
+            Assert((bool)castClickyOk.GetType().GetField("Item1")!.GetValue(castClickyOk)!, "CastBuffById succeeds on Ready item clicky");
+            Assert(mock.SetHotbarShortcutCalls.Count == 0,
+                "Extend SetHotbarShortcut must NEVER be called on Item hotbar shortcuts (ItemIid != 0)");
+
+            // Section 4: Priority re-evaluation on retry end-to-end through Dh5BuffEngine!
+            // Restore Core Death Ward (Bar 1 Slot 1) + Optional Haste (direct ActionDid)
+            object sPrio = readSettings.Invoke(engine, null)!;
+            Array prioArr = Array.CreateInstance(buffDefType, 2);
+            prioArr.SetValue(MakeBuff("death-ward", "Death Ward", 0, 1, 1, 0u), 0);
+            prioArr.SetValue(MakeBuff("haste", "Haste", 1, 0, 0, hasteActionDid), 1);
+            settingsType.GetProperty("Buffs")!.SetValue(sPrio, prioArr);
+            settingsType.GetProperty("CastRetryIntervalSeconds")!.SetValue(sPrio, 0.5);
+            settingsType.GetProperty("GlobalCooldownFloorSeconds")!.SetValue(sPrio, 0.0);
+            settingsType.GetProperty("CastAnimationDelaySeconds")!.SetValue(sPrio, 0.0);
+            saveSettings.Invoke(engine, [sPrio]);
+
+            mock.EntityFloatProps.Clear();
+            mock.EntityDoubleProps.Clear();
+            clockOffsetProp.SetValue(engine, 320.0);
+            await mock.RaiseEffectExpressAsync(101, 0x55000001, 300f, "Death Ward"); // Core active!
+            await (Task)tickOnce.Invoke(engine, null)!;
+
+            mock.HotbarInvokes.Clear();
+            mock.ActionInvokes.Clear();
+            await mock.InvokeChatCommandAsync("bb", "castall"); // Starts by attempting Optional Haste at t=320.0 (unconfirmed!)
+            Assert(mock.ActionInvokes.Count == 1 && mock.ActionInvokes[0].ActionDid == hasteActionDid,
+                "CastAll starts with Missing Optional Haste while Core Death Ward is active");
+
+            // At t=320.15 (inside Haste's 0.5s retry delay!), Core Death Ward expires via OnEffectSuppress!
+            clockOffsetProp.SetValue(engine, 320.15);
+            await mock.RaiseEffectSuppressAsync(101);
+            await (Task)tickOnce.Invoke(engine, null)!;
+            Assert(mock.HotbarInvokes.Count == 1 && mock.HotbarInvokes[0].Bar == 0u && mock.HotbarInvokes[0].Slot == 0u,
+                "Priority re-evaluation: Core Death Ward expiring mid-retry of Optional Haste must cast IMMEDIATELY on the next tick without waiting on Haste's retry delay!");
+            await mock.InvokeChatCommandAsync("bb", "stop");
+
+            // Restore Ori's 4 buffs for Section L/M
+            mock.HotbarSlots.RemoveAll(s => s.Bar == 0u && s.Slot == 4u);
+            await mock.RaiseHotbarChangeAsync(0u, 4u);
+            object sRestoreAfterK5 = readSettings.Invoke(engine, null)!;
+            settingsType.GetProperty("Buffs")!.SetValue(sRestoreAfterK5, buffArr);
+            saveSettings.Invoke(engine, [sRestoreAfterK5]);
+            clockOffsetProp.SetValue(engine, 325.0);
+            await (Task)tickOnce.Invoke(engine, null)!;
+
+            Pass("v1.2.0 DH 5 Cooldown Spec (Sections 1-5): IUInt32Property watch-out, Item->SpellMaster->Base precedence, float/double/int server timers, 3-way ReadFailed/CD?, CastBuffById gate & priority retry");
+        }
+
+        // --- K6. v1.2.1: Live Active-Buff Expiration Math, Alchemist Recipe 0x100011AF -> 0x10000A8D Chain & Startup Seed Retry ---
+        {
+            const uint recipeGlcDid = 0x70033522u;
+            const uint spellGlcDid = 0x70032B5Cu;
+            const uint masterGlcDid = 0x70032B7Du;
+            const int ghEffectDid = 1879049697; // 0x700005E1 Greater Heroism
+            const int permEffectDid = 0x70009911;
+
+            mock.WeenieProps[recipeGlcDid] = new MockWeenieProps
+            {
+                Name = "Alchemical Recipe: Greater Liquid Courage",
+                SpellDid = spellGlcDid,
+                IsActive = true
+            };
+            mock.WeenieProps[spellGlcDid] = new MockWeenieProps
+            {
+                Name = "Greater Liquid Courage",
+                SpellMasterDid = masterGlcDid,
+                IsActive = true
+            };
+            mock.WeenieProps[masterGlcDid] = new MockWeenieProps
+            {
+                Name = "Greater Liquid Courage Master",
+                GrantedEffectDids = [ghEffectDid, 1879052055, 1879072774]
+            };
+            mock.WeenieProps[unchecked((uint)ghEffectDid)] = new MockWeenieProps
+            {
+                EffectName = "Greater Heroism"
+            };
+            mock.WeenieProps[unchecked((uint)permEffectDid)] = new MockWeenieProps
+            {
+                EffectName = "True Seeing"
+            };
+
+            mock.HotbarSlots.Add(new MockHotbarSlot { Bar = 1, Slot = 0, ShortcutType = 2, ReferenceDid = recipeGlcDid });
+            mock.HotbarSlots.Add(new MockHotbarSlot { Bar = 1, Slot = 1, ShortcutType = 2, ReferenceDid = 0x70009912u });
+            await mock.RaiseHotbarChangeAsync(1u, 0u);
+
+            object sV121 = readSettings.Invoke(engine, null)!;
+            Array v121Buffs = Array.CreateInstance(buffDefType, 2);
+            // Hotbar buff with ActionDid = 0 and EffectDids = []!
+            v121Buffs.SetValue(MakeBuff("glc", "Greater Liquid Courage", 0, 2, 1, 0u), 0);
+            v121Buffs.SetValue(MakeBuff("true-seeing", "True Seeing", 0, 2, 2, 0u), 1);
+            settingsType.GetProperty("Buffs")!.SetValue(sV121, v121Buffs);
+            settingsType.GetProperty("GlobalCooldownFloorSeconds")!.SetValue(sV121, 0.0);
+            settingsType.GetProperty("CastAnimationDelaySeconds")!.SetValue(sV121, 0.0);
+            saveSettings.Invoke(engine, [sV121]);
+
+            // 1. ServerTimestamp = 500_000.0 + OnEffectExpress(ApplicationTimestamp = 120.5, Duration = 360f)
+            //    MUST produce ~360s remaining (Active), NEVER 0.0s (Missing), AND match Greater Liquid Courage -> Greater Heroism!
+            double prevServerTs = mock.ServerTimestamp;
+            mock.ServerTimestamp = 500_000.0;
+            clockOffsetProp.SetValue(engine, 350.0);
+            await (Task)tickOnce.Invoke(engine, null)!;
+
+            await mock.RaiseEffectExpressAsync(
+                effectId: 9101,
+                effectDid: ghEffectDid,
+                duration: 360f,
+                name: "Greater Heroism",
+                applicationTimestamp: 120.5);
+            await (Task)tickOnce.Invoke(engine, null)!;
+
+            object stGlc = GetStatusById(getHud.Invoke(engine, null)!, "glc");
+            Assert(stGlc.GetType().GetProperty("State")!.GetValue(stGlc)!.ToString() == "Active",
+                "Greater Liquid Courage must match active Greater Heroism via 0x100011AF -> 0x100011CB -> 0x10000A8D and NOT zero out from ServerTimestamp");
+            double? remGlc = (double?)stGlc.GetType().GetProperty("RemainingSeconds")!.GetValue(stGlc);
+            Assert(remGlc.HasValue && remGlc.Value > 350.0 && remGlc.Value <= 360.5,
+                $"Expected ~360s remaining with AppTs=120.5 and ServerTs=500000, got {remGlc}");
+
+            // Cast All must cast 0 times for Greater Liquid Courage (already Active!)
+            mock.HotbarInvokes.Clear();
+            await mock.RaiseEffectExpressAsync(
+                effectId: 9102,
+                effectDid: permEffectDid,
+                duration: -1f,
+                name: "True Seeing",
+                applicationTimestamp: 50.0);
+            object stPerm = GetStatusById(getHud.Invoke(engine, null)!, "true-seeing");
+            Assert(stPerm.GetType().GetProperty("State")!.GetValue(stPerm)!.ToString() == "Active",
+                "Duration=-1f must mark effect Active");
+            Assert((bool)stPerm.GetType().GetProperty("IsPermanent")!.GetValue(stPerm)!,
+                "Duration=-1f must mark IsPermanent == true");
+
+            await mock.InvokeChatCommandAsync("bb", "castall");
+            Assert(mock.HotbarInvokes.Count == 0,
+                $"Active recipe buff + permanent buff must trigger 0 recasts (got {mock.HotbarInvokes.Count})");
+
+            // 2. Negative ApplicationTimestamp (-40.0) on zone-in + Duration=360f -> ~320s remaining (Active)!
+            await mock.RaiseEffectExpressAsync(
+                effectId: 9101,
+                effectDid: ghEffectDid,
+                duration: 360f,
+                name: "Greater Heroism",
+                applicationTimestamp: -40.0);
+            object stZoneIn = GetStatusById(getHud.Invoke(engine, null)!, "glc");
+            double? remZoneIn = (double?)stZoneIn.GetType().GetProperty("RemainingSeconds")!.GetValue(stZoneIn);
+            Assert(stZoneIn.GetType().GetProperty("State")!.GetValue(stZoneIn)!.ToString() == "Active",
+                "Zone-in negative AppTs=-40 + Dur=360 must stay Active");
+            Assert(remZoneIn.HasValue && remZoneIn.Value > 314.0 && remZoneIn.Value <= 320.5,
+                $"Zone-in negative AppTs=-40 + Dur=360 must produce ~320s remaining, got {remZoneIn}");
+
+            // Cleanup & restore Ori's buffs and ServerTimestamp
+            await mock.RaiseEffectSuppressAsync(9101);
+            await mock.RaiseEffectSuppressAsync(9102);
+            mock.ServerTimestamp = prevServerTs;
+            mock.HotbarSlots.RemoveAll(s => s.Bar == 1u && (s.Slot == 0u || s.Slot == 1u));
+            await mock.RaiseHotbarChangeAsync(1u, 0u);
+            object sRestoreAfterK6 = readSettings.Invoke(engine, null)!;
+            settingsType.GetProperty("Buffs")!.SetValue(sRestoreAfterK6, buffArr);
+            saveSettings.Invoke(engine, [sRestoreAfterK6]);
+            clockOffsetProp.SetValue(engine, 360.0);
+            await (Task)tickOnce.Invoke(engine, null)!;
+
+            Pass("v1.2.1 DH 5 active-buff expiration math (AppTs=120.5/ServerTs=500k, zone-in AppTs=-40, Dur=-1f permanent) & Alchemist recipe 0x100011AF->0x100011CB->0x10000A8D matching (0 recasts)");
+        }
+
+        // --- K7. v1.2.1 Proactive .dat Audit: SLA/Wrapper Links (0x1000354D/0x100087D6/0x10001809), Execution/Use Effects (0x10001D75/0x10000A1C), Toggle Protection (0x10001D47), ICharacter Spell Fallback & IsHarmful Guard ---
+        {
+            // 1a. Active Death Ward SLA keeps outer ActionDid/SpCost/Timer1 while harvesting GrantedEffectDids & SupportsExtend from GrantedSpell
+            const uint dwSlaDid = 0x70030993u;
+            const uint dwBaseSpellDid = 0x7000C7A4u;
+            const int dwGrantedEffDid = 0x70007777;
+            const uint dwSlaTimer1 = 0x1000B5A3u;
+            const uint dwSpellTimer1 = 0x10009999u;
+            mock.WeenieProps[dwSlaDid] = new MockWeenieProps
+            {
+                Name = "Death Ward (SLA)",
+                IsActive = true,
+                SpCost = 8,
+                CooldownTimer1 = dwSlaTimer1,
+                GrantedSpellDid = dwBaseSpellDid
+            };
+            mock.WeenieProps[dwBaseSpellDid] = new MockWeenieProps
+            {
+                Name = "Death Ward",
+                IsActive = true,
+                SpCost = 25,
+                CooldownTimer1 = dwSpellTimer1,
+                SpellMetamagicFlags = 0x1L,
+                GrantedEffectDids = [dwGrantedEffDid]
+            };
+
+            object dwSlaMeta = resolveMeta.Invoke(engine, [dwSlaDid])!;
+            Assert((uint)dwSlaMeta.GetType().GetProperty("ResolvedActionDid")!.GetValue(dwSlaMeta)! == dwSlaDid,
+                "Active SLA must preserve outer Feat ActionDid (0x70030993)");
+            Assert((int)dwSlaMeta.GetType().GetProperty("SpCost")!.GetValue(dwSlaMeta)! == 8,
+                "Active SLA must preserve its SLA SpCost (8, not base spell's 25)");
+            uint[] slaTimers = (uint[])dwSlaMeta.GetType().GetProperty("CooldownTimerPropIds")!.GetValue(dwSlaMeta)!;
+            Assert(slaTimers.Length >= 1 && slaTimers[0] == dwSlaTimer1,
+                "Active SLA must preserve its primary SLA Timer1 (0x1000B5A3)");
+            Assert((bool?)dwSlaMeta.GetType().GetProperty("SupportsExtend")!.GetValue(dwSlaMeta) == true,
+                "Active SLA must harvest SupportsExtend from GrantedSpell");
+            int[]? slaEffs = (int[]?)dwSlaMeta.GetType().GetProperty("GrantedEffectDids")!.GetValue(dwSlaMeta);
+            Assert(slaEffs is not null && slaEffs.Contains(dwGrantedEffDid),
+                "Active SLA must harvest GrantedEffectDids from GrantedSpell (0x1000354D)");
+
+            // 1b. Inactive wrappers promote Feat_BaseFeat (0x10001809) & Feat_GrantedSpells_Array (0x100087D6) + ExecutionEffects (0x10001D75) + ToggleProp (0x10001D47)
+            const uint sdRank2Did = 0x70020444u;
+            const uint sdBaseDid = 0x70020440u;
+            const uint sdToggleProp = 0x100088F9u;
+            const int sdExecEffDid = 0x700204EB;
+            mock.WeenieProps[sdRank2Did] = new MockWeenieProps
+            {
+                Name = "Sacred Defense",
+                IsActive = false,
+                FeatBaseFeatDid = sdBaseDid
+            };
+            mock.WeenieProps[sdBaseDid] = new MockWeenieProps
+            {
+                Name = "Sacred Defense",
+                IsActive = true,
+                IsToggle = true,
+                TogglePropertyName = sdToggleProp,
+                ExecutionEffectDids = [sdExecEffDid]
+            };
+            object sdMeta = resolveMeta.Invoke(engine, [sdRank2Did])!;
+            Assert((uint)sdMeta.GetType().GetProperty("ResolvedActionDid")!.GetValue(sdMeta)! == sdBaseDid,
+                "Inactive Rank 2 wrapper must promote Feat_BaseFeat (0x10001809) to ResolvedActionDid");
+            Assert((uint?)sdMeta.GetType().GetProperty("TogglePropertyId")!.GetValue(sdMeta) == sdToggleProp,
+                "Sacred Defense must extract TogglePropertyId (0x10001D47)");
+            int[]? sdEffs = (int[]?)sdMeta.GetType().GetProperty("GrantedEffectDids")!.GetValue(sdMeta);
+            Assert(sdEffs is not null && sdEffs.Contains(sdExecEffDid),
+                "Sacred Defense must extract ExecutionEffectDids (0x10001D75)");
+
+            const uint blurWrapperDid = 0x70020A6Cu;
+            const uint blurSlaSpellDid = 0x70020AADu;
+            const int blurEffDid = 0x70020AAE;
+            mock.WeenieProps[blurWrapperDid] = new MockWeenieProps
+            {
+                Name = "Blur (SLA)",
+                IsActive = false,
+                GrantedSpellsArrayDids = [blurSlaSpellDid]
+            };
+            mock.WeenieProps[blurSlaSpellDid] = new MockWeenieProps
+            {
+                Name = "Blur",
+                IsActive = true,
+                UseEffectDids = [blurEffDid]
+            };
+            object blurMeta = resolveMeta.Invoke(engine, [blurWrapperDid])!;
+            Assert((uint)blurMeta.GetType().GetProperty("ResolvedActionDid")!.GetValue(blurMeta)! == blurSlaSpellDid,
+                "Inactive GrantedSpells_Array wrapper must promote granted spell to ResolvedActionDid");
+            int[]? blurEffs = (int[]?)blurMeta.GetType().GetProperty("GrantedEffectDids")!.GetValue(blurMeta);
+            Assert(blurEffs is not null && blurEffs.Contains(blurEffDid),
+                "Effect_OnUseEffects (0x10000A1C) must be harvested into GrantedEffectDids");
+
+            // Metamagic toggle (FeatMetamagicFlags != 0) must NOT set TogglePropertyId
+            const uint mmToggleDid = 0x70020BB1u;
+            mock.WeenieProps[mmToggleDid] = new MockWeenieProps
+            {
+                Name = "Quicken Spell",
+                IsActive = true,
+                IsToggle = true,
+                FeatMetamagicFlags = 0x2L,
+                TogglePropertyName = 0x10009990u
+            };
+            object mmMeta = resolveMeta.Invoke(engine, [mmToggleDid])!;
+            Assert(mmMeta.GetType().GetProperty("TogglePropertyId")!.GetValue(mmMeta) is null,
+                "Metamagic toggle (FeatMetamagicFlags != 0) must not be treated as a buff TogglePropertyId");
+
+            // 3. End-to-end Toggle Protection: Sacred Defense ON on selfEntity -> Active (Permanent) & 0 recasts even with 0 active effects!
+            object sToggle = readSettings.Invoke(engine, null)!;
+            Array toggleBuffs = Array.CreateInstance(buffDefType, 1);
+            toggleBuffs.SetValue(MakeBuff("sacred-defense", "Sacred Defense", 0, 0, 0, sdRank2Did), 0);
+            settingsType.GetProperty("Buffs")!.SetValue(sToggle, toggleBuffs);
+            saveSettings.Invoke(engine, [sToggle]);
+
+            mock.EntityInt32Props[sdToggleProp] = 1;
+            mock.ActionInvokes.Clear();
+            clockOffsetProp.SetValue(engine, 370.0);
+            await (Task)tickOnce.Invoke(engine, null)!;
+
+            object stSdOn = GetStatusById(getHud.Invoke(engine, null)!, "sacred-defense");
+            Assert(stSdOn.GetType().GetProperty("State")!.GetValue(stSdOn)!.ToString() == "Active",
+                "Active toggle (0x10001D47 != 0 on selfEntity) must mark Sacred Defense Active");
+            Assert((bool)stSdOn.GetType().GetProperty("IsPermanent")!.GetValue(stSdOn)!,
+                "Active toggle must be marked IsPermanent");
+            await mock.InvokeChatCommandAsync("bb", "castall");
+            Assert(mock.ActionInvokes.Count == 0,
+                "Active toggle must NEVER be recast/toggled OFF by Cast All");
+
+            mock.EntityInt32Props[sdToggleProp] = 0;
+            // Also express an instantaneous one-shot sub-effect (0x10000A46 Effect_IsInstantaneous == 1, e.g. 'Remove Rage Effects' 0x70011101)
+            // with Duration=null: it MUST NOT latch as a fake permanent active buff when the stance is OFF!
+            const int instantDispelEffDid = 0x70011101;
+            mock.WeenieProps[unchecked((uint)instantDispelEffDid)] = new MockWeenieProps
+            {
+                EffectName = "Remove Rage Effects",
+                EffectIsInstantaneous = true
+            };
+            mock.WeenieProps[sdBaseDid].ExecutionEffectDids = [sdExecEffDid, instantDispelEffDid];
+            await mock.RaiseEffectExpressAsync(9199, instantDispelEffDid, duration: null, name: "Remove Rage Effects");
+
+            clockOffsetProp.SetValue(engine, 371.0);
+            await (Task)tickOnce.Invoke(engine, null)!;
+            object stSdOff = GetStatusById(getHud.Invoke(engine, null)!, "sacred-defense");
+            Assert(stSdOff.GetType().GetProperty("State")!.GetValue(stSdOff)!.ToString() == "Missing",
+                "Inactive toggle (0x10001D47 == 0) + instantaneous 0x10000A46 sub-effect must stay Missing (never latch as Permanent!)");
+            mock.EntityInt32Props.Remove(sdToggleProp);
+
+            // Multi-selector Spell_Choice_Array (0x10002CB2, e.g. Resist Energy 0x70005E2B -> 0x100011AD -> 0x10002CB2 -> choice -> Spell_Master -> 0x10000A8D)
+            const uint reMasterDid = 0x70005E2Bu;
+            const uint reSelectorDid = 0x70006518u;
+            const uint reChoiceAcidDid = 0x70000300u;
+            const uint reChoiceAcidSmDid = 0x70000686u;
+            const int reAcidEffDid = 0x700002CB;
+            mock.WeenieProps[reMasterDid] = new MockWeenieProps
+            {
+                Name = "Resist Energy",
+                IsActive = true,
+                SpellArrayDids = [reSelectorDid]
+            };
+            mock.WeenieProps[reSelectorDid] = new MockWeenieProps
+            {
+                SpellMasterDid = reMasterDid,
+                SpellChoiceArrayDids = [reChoiceAcidDid]
+            };
+            mock.WeenieProps[reChoiceAcidDid] = new MockWeenieProps
+            {
+                Name = "Resist Energy: Acid",
+                IsActive = true,
+                SpellMasterDid = reChoiceAcidSmDid
+            };
+            mock.WeenieProps[reChoiceAcidSmDid] = new MockWeenieProps
+            {
+                GrantedEffectDids = [reAcidEffDid]
+            };
+            object reMeta = resolveMeta.Invoke(engine, [reMasterDid])!;
+            int[]? reEffs = (int[]?)reMeta.GetType().GetProperty("GrantedEffectDids")!.GetValue(reMeta);
+            Assert(reEffs is not null && reEffs.Contains(reAcidEffDid),
+                "Multi-selector spell (0x100011AD -> 0x10002CB2 Spell_Choice_Array) must harvest choice GrantedEffectDids");
+
+            // 4. ICharacter.Properties Spellbook fallback + Name_Qualified (0x100018AA) + IsHarmful guard on active spells
+            const uint buildFallbackSpellDid = 0x70044111u;
+            mock.WeenieProps[buildFallbackSpellDid] = new MockWeenieProps
+            {
+                QualifiedName = "Shield of Faith",
+                IsActive = true,
+                EffectIsHarmful = true // Stray Effect_IsHarmful on an active spell must NOT mark it harmful!
+            };
+            var savedPrepared = mock.PreparedSpells.ToList();
+            var savedKnown = mock.KnownSpells.ToList();
+            mock.PreparedSpells.Clear();
+            mock.KnownSpells.Clear();
+            mock.CharacterBuildSpellDids.Add(buildFallbackSpellDid);
+
+            MethodInfo scanBuildMethod = engineType.GetMethod("ScanBuildAbilitiesAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            Task scanTask = (Task)scanBuildMethod.Invoke(engine, null)!;
+            await scanTask;
+            Array scannedFallback = (Array)scanTask.GetType().GetProperty("Result")!.GetValue(scanTask)!;
+            object? foundSpell = scannedFallback.Cast<object>().FirstOrDefault(e =>
+                (uint)e.GetType().GetProperty("ActionDid")!.GetValue(e)! == buildFallbackSpellDid);
+            Assert(foundSpell is not null, "ICharacter.Properties spellbook fallback must discover spells when GetSpellbooks() is empty");
+            Assert((string)foundSpell!.GetType().GetProperty("Name")!.GetValue(foundSpell)! == "Shield of Faith",
+                "TryExtractWeenieName must read Name_Qualified (0x100018AA) via IStringInfoProperty.Text");
+            Assert(!(bool)foundSpell.GetType().GetProperty("IsHarmful")!.GetValue(foundSpell)!,
+                "Stray Effect_IsHarmful (0x10000A49) on an active spell (IsActive=true) must NOT classify it as IsHarmful");
+
+            // Restore Ori's spellbooks & buffs
+            mock.CharacterBuildSpellDids.Clear();
+            mock.PreparedSpells.AddRange(savedPrepared);
+            mock.KnownSpells.AddRange(savedKnown);
+            object sRestoreAfterK7 = readSettings.Invoke(engine, null)!;
+            settingsType.GetProperty("Buffs")!.SetValue(sRestoreAfterK7, buffArr);
+            saveSettings.Invoke(engine, [sRestoreAfterK7]);
+            clockOffsetProp.SetValue(engine, 375.0);
+            await (Task)tickOnce.Invoke(engine, null)!;
+
+            Pass("v1.2.1 DH 5 proactive .dat audit: SLA/wrapper hops (0x1000354D/0x100087D6/0x10001809), Execution/Use effects (0x10001D75/0x10000A1C), Toggle protection (0x10001D47), ICharacter spell fallback & IsHarmful guard");
+        }
+
         // --- L. Chat Commands (/bb & /buffbot) + RadialRing 0.000 px Jitter ---
         mock.ChatMessages.Clear();
         await mock.InvokeChatCommandAsync("bb", "status");
@@ -1740,6 +2404,52 @@ internal static class Program
         Assert(activeCharKeyProp.GetValue(engine) is null, "OnLogout must revert to shared profile");
         Pass("Character-swap (CharA -> blank CharB -> Lyra) & OnLogout profile/cache isolation");
 
+        // --- M2. v1.2.1 Resilient Startup Effect Seeding (up to 3 checks spaced >= 1.0s while empty, then 0 calls) ---
+        {
+            mock.ActiveEffects.Clear();
+            mock.CharacterId = 0x30000003UL;
+            mock.EntityName = "Panther";
+            mock.FallbackCharacterName = "Panther";
+            int calls0 = mock.GetActiveEffectsCallCount;
+
+            // Tick 1 at t=400.0: GetActiveEffects() returns empty (attempt 1)
+            clockOffsetProp.SetValue(engine, 400.0);
+            await (Task)tickOnce.Invoke(engine, null)!;
+            Assert(mock.GetActiveEffectsCallCount == calls0 + 1, "Initial login tick runs startup seed #1");
+
+            // Tick 2 at t=400.4 (< 1.0s): must NOT re-call GetActiveEffects()
+            clockOffsetProp.SetValue(engine, 400.4);
+            await (Task)tickOnce.Invoke(engine, null)!;
+            Assert(mock.GetActiveEffectsCallCount == calls0 + 1, "Tick < 1.0s after empty seed must not retry yet");
+
+            // Now late-streaming buff arrives in DH before attempt 2 at t=401.2 (>= 1.0s)!
+            mock.ActiveEffects[9301] = new MockActiveEffect
+            {
+                EffectId = 9301,
+                EffectDid = 0x55000001,
+                Name = "Death Ward",
+                Duration = 360f,
+                Expiration = DateTime.UtcNow.AddSeconds(350)
+            };
+            clockOffsetProp.SetValue(engine, 401.2);
+            await (Task)tickOnce.Invoke(engine, null)!;
+            Assert(mock.GetActiveEffectsCallCount == calls0 + 2, "Startup seed #2 runs after >= 1.0s when still empty and picks up late-streaming buff");
+
+            // Subsequent ticks across +10s must make 0 further GetActiveEffects() calls!
+            for (int i = 1; i <= 5; i++)
+            {
+                clockOffsetProp.SetValue(engine, 401.2 + i * 2.0);
+                await (Task)tickOnce.Invoke(engine, null)!;
+            }
+            Assert(mock.GetActiveEffectsCallCount == calls0 + 2, "Once startup seed succeeds, 0 further GetActiveEffects() calls ever run");
+
+            mock.CharacterId = 0UL;
+            mock.EntityName = "";
+            mock.FallbackCharacterName = "";
+            await mock.RaiseLogoutAsync();
+            Pass("v1.2.1 DH 5 resilient startup active-effect seeding (retries >= 1.0s while empty, then 0 calls)");
+        }
+
         // --- N. ResetUi() & Clean Dispose() ---
         object sBeforeReset = readSettings.Invoke(engine, null)!;
         settingsType.GetProperty("HudX")!.SetValue(sBeforeReset, 0.25);
@@ -1781,6 +2491,18 @@ internal static class Program
         throw new Exception($"Buff '{buffId}' not found in queue");
     }
 
+    private static object GetStatusById(object snapshot, string buffId)
+    {
+        Array statuses = (Array)snapshot.GetType().GetProperty("AllStatuses")!.GetValue(snapshot)!;
+        foreach (object st in statuses)
+        {
+            object def = st.GetType().GetProperty("Definition")!.GetValue(st)!;
+            if ((string)def.GetType().GetProperty("Id")!.GetValue(def)! == buffId)
+                return st;
+        }
+        throw new Exception($"Status '{buffId}' not found in AllStatuses");
+    }
+
     private static int[] GetBuffEffectDids(object settings, string buffId)
     {
         Array buffs = (Array)settings.GetType().GetProperty("Buffs")!.GetValue(settings)!;
@@ -1799,19 +2521,35 @@ internal static class Program
     private sealed class MockWeenieProps
     {
         public string? Name { get; set; }
+        public string? QualifiedName { get; set; }
         public string? EffectName { get; set; }
+        public uint SpellDid { get; set; }
         public uint SpellMasterDid { get; set; }
         public uint UsageActionDid { get; set; }
         public uint EnhancementCellFeatDid { get; set; }
+        public uint FeatBaseFeatDid { get; set; }
+        public uint GrantedSpellDid { get; set; }
+        public uint[]? GrantedSpellsArrayDids { get; set; }
+        public int[]? GrantedEffectDids { get; set; }
+        public int[]? ExecutionEffectDids { get; set; }
+        public int[]? UseEffectDids { get; set; }
+        public uint[]? SpellArrayDids { get; set; }
+        public uint TogglePropertyName { get; set; }
         public uint CooldownTimer1 { get; set; }
+        public uint CooldownTimer2 { get; set; }
+        public uint CooldownTimer3 { get; set; }
         public double CooldownDuration1 { get; set; }
+        public bool ExposeTimersOnlyViaGenericGetProperty { get; set; }
+        public bool ThrowInvalidCastOnGenericGetProperty { get; set; }
         public uint ChargePropId { get; set; }
         public int SpCost { get; set; }
         public bool IsActive { get; set; }
         public bool IsToggle { get; set; }
         public bool IsHarmful { get; set; }
         public bool EffectIsHarmful { get; set; }
+        public bool EffectIsInstantaneous { get; set; }
         public bool IsGuildBuff { get; set; }
+        public uint[]? SpellChoiceArrayDids { get; set; }
         public int TargetType { get; set; }
         public long? SpellMetamagicFlags { get; set; }
         public long? FeatMetamagicFlags { get; set; }
@@ -1854,8 +2592,10 @@ internal static class Program
         public int SelfSpellPoints = 1000;
         public double ServerTimestamp = 1000.0;
         public bool FailTargetedHotbarForSlot0;
+        public bool FailNextHydration;
         public int GetActiveEffectsCallCount;
         public int GetHotbarMapCallCount;
+        public readonly Dictionary<uint, int> WeeniePropCallCounts = new();
 
         // Wave 1 concurrency barrier
         public bool EnableWave1Barrier;
@@ -1871,7 +2611,9 @@ internal static class Program
         public readonly List<string> ChatMessages = new();
 
         public readonly Dictionary<uint, double> EntityDoubleProps = new();
+        public readonly Dictionary<uint, float> EntityFloatProps = new();
         public readonly Dictionary<uint, int> EntityInt32Props = new();
+        public readonly HashSet<uint> EntityCorruptTimerProps = new();
         public readonly Dictionary<uint, MockWeenieProps> WeenieProps = new();
         public readonly List<MockHotbarSlot> HotbarSlots = new();
         public readonly Dictionary<int, MockActiveEffect> ActiveEffects = new();
@@ -1881,6 +2623,7 @@ internal static class Program
         public readonly List<(string Name, List<uint> Dids)> DestinyTrees = new();
         public readonly List<(string Name, List<uint> Dids)> ReaperTrees = new();
         public readonly List<uint> CharacterFeatDids = new();
+        public readonly List<uint> CharacterBuildSpellDids = new();
 
         private readonly List<Delegate> _effectExpressHandlers = new();
         private readonly List<Delegate> _effectSuppressHandlers = new();
@@ -1932,6 +2675,7 @@ internal static class Program
                 case "GetWeenieProperties":
                 {
                     uint did = (uint)args[0]!;
+                    WeeniePropCallCounts[did] = WeeniePropCallCounts.GetValueOrDefault(did) + 1;
                     return WeenieProps.TryGetValue(did, out var wp) ? CreateWeeniePropsProxy(wp) : null;
                 }
                 case "GetHotbarMap":
@@ -2138,7 +2882,15 @@ internal static class Program
                 await (Task)h.DynamicInvoke(args)!;
         }
 
-        public async Task RaiseEffectExpressAsync(int effectId, int effectDid, float? duration, string? name = null, bool isGuildBuff = false)
+        public async Task RaiseEffectExpressAsync(
+            int effectId,
+            int effectDid,
+            float? duration,
+            string? name = null,
+            bool isGuildBuff = false,
+            int? ablativeReduction = null,
+            double? applicationTimestamp = null,
+            DateTime? createdDateTime = null)
         {
             Type propType = Sdk.GetType("VoK.Sdk.Properties.IProperty")!;
             Type propListType = typeof(List<>).MakeGenericType(propType);
@@ -2153,16 +2905,45 @@ internal static class Program
                     addProp.Invoke(propsList, [CreateInt32PropertyProxy(EffectIsGuildBuffPropertyId, 1)]);
             }
 
+            DateTime created = createdDateTime ?? DateTime.UtcNow;
             object proxy = CreateProxy(Sdk.GetType("VoK.Sdk.Ddo.IEffectExpress")!, (m, _) => m.Name switch
             {
                 "get_EffectId" => (int?)effectId,
                 "get_EffectDid" => effectDid,
                 "get_Duration" => duration,
-                "get_CreatedDateTime" => DateTime.UtcNow,
+                "get_ApplicationTimestamp" => applicationTimestamp,
+                "get_AblativeReduction" => ablativeReduction,
+                "get_CreatedDateTime" => created,
                 "get_Properties" => propsList,
                 _ => null
             });
             foreach (var h in _effectExpressHandlers)
+                await (Task)h.DynamicInvoke(proxy)!;
+        }
+
+        public async Task RaiseEffectUpdateDurationAsync(int effectId, int remainingSeconds, float originalDuration, bool isPaused)
+        {
+            object proxy = CreateProxy(Sdk.GetType("VoK.Sdk.Ddo.IEffectUpdateDuration")!, (m, _) => m.Name switch
+            {
+                "get_EffectId" => effectId,
+                "get_RemainingSeconds" => remainingSeconds,
+                "get_OriginalDuration" => originalDuration,
+                "get_IsPaused" => isPaused,
+                _ => null
+            });
+            foreach (var h in _effectDurationHandlers)
+                await (Task)h.DynamicInvoke(proxy)!;
+        }
+
+        public async Task RaiseEffectAblativeUseAsync(int effectId, int damageAmount)
+        {
+            object proxy = CreateProxy(Sdk.GetType("VoK.Sdk.Ddo.IEffectAblativeUse")!, (m, _) => m.Name switch
+            {
+                "get_EffectId" => effectId,
+                "get_DamageAmount" => damageAmount,
+                _ => null
+            });
+            foreach (var h in _effectAblativeHandlers)
                 await (Task)h.DynamicInvoke(proxy)!;
         }
 
@@ -2228,6 +3009,11 @@ internal static class Program
         private Task RecordHydration(IEnumerable<uint> propIds)
         {
             HydrationHistory.Add(propIds.ToArray());
+            if (FailNextHydration)
+            {
+                FailNextHydration = false;
+                return Task.FromException(new InvalidOperationException("Simulated hydration failure"));
+            }
             return Task.CompletedTask;
         }
 
@@ -2237,8 +3023,12 @@ internal static class Program
                 return CreateInt32PropertyProxy(propId, LifeState);
             if (propId == DeathSoulStoneIdPropertyId)
                 return null;
+            if (EntityCorruptTimerProps.Contains(propId))
+                return CreateStringPropertyProxy(propId, "CorruptTimer", "not-a-number");
             if (EntityDoubleProps.TryGetValue(propId, out double dv))
                 return CreateDoublePropertyProxy(propId, dv);
+            if (EntityFloatProps.TryGetValue(propId, out float fv))
+                return CreateFloatPropertyProxy(propId, fv);
             if (EntityInt32Props.TryGetValue(propId, out int iv))
                 return CreateInt32PropertyProxy(propId, iv);
             return null;
@@ -2252,15 +3042,43 @@ internal static class Program
                 if (m.Name == "get_Name") return wp.Name;
                 if (args.Length == 0) return null;
                 uint pid = (uint)args[0]!;
+                if (m.Name == "GetProperty" && m.IsGenericMethod)
+                {
+                    if (pid == ActionCooldownTimer1PropertyId && wp.CooldownTimer1 > 0)
+                        return CreateUInt32PropertyProxy(pid, wp.CooldownTimer1);
+                    if (pid == ActionCooldownTimer2PropertyId && wp.CooldownTimer2 > 0)
+                        return CreateUInt32PropertyProxy(pid, wp.CooldownTimer2);
+                    if (pid == ActionCooldownTimer3PropertyId && wp.CooldownTimer3 > 0)
+                        return CreateUInt32PropertyProxy(pid, wp.CooldownTimer3);
+                    if (wp.ThrowInvalidCastOnGenericGetProperty)
+                        throw new InvalidCastException($"Simulated non-IUInt32Property cast failure for 0x{pid:X}");
+                    return null;
+                }
                 return m.Name switch
                 {
                     "GetPropertyIdProperty" => pid switch
                     {
+                        0x100011AFu when wp.SpellDid > 0 => CreateUInt32PropertyProxy(pid, wp.SpellDid),
                         SpellMasterPropertyId when wp.SpellMasterDid > 0 => CreateUInt32PropertyProxy(pid, wp.SpellMasterDid),
                         UsageActionDidPropertyId when wp.UsageActionDid > 0 => CreateUInt32PropertyProxy(pid, wp.UsageActionDid),
                         EnhancementCellFeatPropertyId when wp.EnhancementCellFeatDid > 0 => CreateUInt32PropertyProxy(pid, wp.EnhancementCellFeatDid),
-                        ActionCooldownTimer1PropertyId when wp.CooldownTimer1 > 0 => CreateUInt32PropertyProxy(pid, wp.CooldownTimer1),
+                        0x10001809u when wp.FeatBaseFeatDid > 0 => CreateUInt32PropertyProxy(pid, wp.FeatBaseFeatDid),
+                        0x1000354Du when wp.GrantedSpellDid > 0 => CreateUInt32PropertyProxy(pid, wp.GrantedSpellDid),
+                        0x10001D47u when wp.TogglePropertyName > 0 => CreateUInt32PropertyProxy(pid, wp.TogglePropertyName),
+                        ActionCooldownTimer1PropertyId when !wp.ExposeTimersOnlyViaGenericGetProperty && wp.CooldownTimer1 > 0 => CreateUInt32PropertyProxy(pid, wp.CooldownTimer1),
+                        ActionCooldownTimer2PropertyId when !wp.ExposeTimersOnlyViaGenericGetProperty && wp.CooldownTimer2 > 0 => CreateUInt32PropertyProxy(pid, wp.CooldownTimer2),
+                        ActionCooldownTimer3PropertyId when !wp.ExposeTimersOnlyViaGenericGetProperty && wp.CooldownTimer3 > 0 => CreateUInt32PropertyProxy(pid, wp.CooldownTimer3),
                         FeatActivationCounterNamePropertyId when wp.ChargePropId > 0 => CreateUInt32PropertyProxy(pid, wp.ChargePropId),
+                        _ => null
+                    },
+                    "GetArrayProperty" => pid switch
+                    {
+                        0x10000A8Du when wp.GrantedEffectDids is { Length: > 0 } => CreateOnSpellEffectsArrayProxy(wp.GrantedEffectDids),
+                        0x10001D75u when wp.ExecutionEffectDids is { Length: > 0 } => CreateDirectEffectArrayProxy(0x10001D75u, wp.ExecutionEffectDids),
+                        0x10000A1Cu when wp.UseEffectDids is { Length: > 0 } => CreateDirectEffectArrayProxy(0x10000A1Cu, wp.UseEffectDids),
+                        0x100087D6u when wp.GrantedSpellsArrayDids is { Length: > 0 } => CreateDirectDidArrayProxy(0x100087D6u, wp.GrantedSpellsArrayDids),
+                        0x100011ADu when wp.SpellArrayDids is { Length: > 0 } => CreateSpellArrayProxy(wp.SpellArrayDids),
+                        0x10002CB2u when wp.SpellChoiceArrayDids is { Length: > 0 } => CreateDirectDidArrayProxy(0x10002CB2u, wp.SpellChoiceArrayDids),
                         _ => null
                     },
                     "GetBitFieldProperty" => pid switch
@@ -2268,6 +3086,11 @@ internal static class Program
                         ActionTargetTypePropertyId when wp.TargetType != 0 => CreateBitFieldPropertyProxy(pid, wp.TargetType),
                         SpellMetamagicFlagsPropId when wp.SpellMetamagicFlags.HasValue => CreateBitFieldPropertyProxy(pid, wp.SpellMetamagicFlags.Value),
                         FeatMetamagicFlagsPropId when wp.FeatMetamagicFlags.HasValue => CreateBitFieldPropertyProxy(pid, wp.FeatMetamagicFlags.Value),
+                        _ => null
+                    },
+                    "GetStringInfoProperty" => pid switch
+                    {
+                        0x100018AAu when !string.IsNullOrEmpty(wp.QualifiedName) => CreateStringInfoPropertyProxy(pid, wp.QualifiedName),
                         _ => null
                     },
                     "GetStringProperty" => pid switch
@@ -2281,16 +3104,31 @@ internal static class Program
                     {
                         ActionSpCostPropertyId when wp.SpCost > 0 => (int?)wp.SpCost,
                         ActionIsActivePropertyId when wp.IsActive => (int?)1,
+                        0x10001AE5u when wp.IsToggle => (int?)1,
                         ActionIsHarmfulPropertyId when wp.IsHarmful => (int?)1,
                         EffectIsHarmfulPropertyId when wp.EffectIsHarmful => (int?)1,
+                        0x10000A46u when wp.EffectIsInstantaneous => (int?)1,
                         EffectIsGuildBuffPropertyId when wp.IsGuildBuff => (int?)1,
                         _ => null
                     },
                     "GetProperty" => pid switch
                     {
+                        0x100011AFu when wp.SpellDid > 0 => CreateUInt32PropertyProxy(pid, wp.SpellDid),
+                        0x10001809u when wp.FeatBaseFeatDid > 0 => CreateUInt32PropertyProxy(pid, wp.FeatBaseFeatDid),
+                        0x1000354Du when wp.GrantedSpellDid > 0 => CreateUInt32PropertyProxy(pid, wp.GrantedSpellDid),
+                        0x10001D47u when wp.TogglePropertyName > 0 => CreateUInt32PropertyProxy(pid, wp.TogglePropertyName),
+                        0x10000A8Du when wp.GrantedEffectDids is { Length: > 0 } => CreateOnSpellEffectsArrayProxy(wp.GrantedEffectDids),
+                        0x10001D75u when wp.ExecutionEffectDids is { Length: > 0 } => CreateDirectEffectArrayProxy(0x10001D75u, wp.ExecutionEffectDids),
+                        0x10000A1Cu when wp.UseEffectDids is { Length: > 0 } => CreateDirectEffectArrayProxy(0x10000A1Cu, wp.UseEffectDids),
+                        0x100087D6u when wp.GrantedSpellsArrayDids is { Length: > 0 } => CreateDirectDidArrayProxy(0x100087D6u, wp.GrantedSpellsArrayDids),
+                        0x100011ADu when wp.SpellArrayDids is { Length: > 0 } => CreateSpellArrayProxy(wp.SpellArrayDids),
+                        0x10002CB2u when wp.SpellChoiceArrayDids is { Length: > 0 } => CreateDirectDidArrayProxy(0x10002CB2u, wp.SpellChoiceArrayDids),
+                        0x100018AAu when !string.IsNullOrEmpty(wp.QualifiedName) => CreateStringInfoPropertyProxy(pid, wp.QualifiedName),
                         ActionIsActivePropertyId when wp.IsActive => CreateInt32PropertyProxy(pid, 1),
+                        0x10001AE5u when wp.IsToggle => CreateInt32PropertyProxy(pid, 1),
                         ActionIsHarmfulPropertyId when wp.IsHarmful => CreateInt32PropertyProxy(pid, 1),
                         EffectIsHarmfulPropertyId when wp.EffectIsHarmful => CreateInt32PropertyProxy(pid, 1),
+                        0x10000A46u when wp.EffectIsInstantaneous => CreateInt32PropertyProxy(pid, 1),
                         EffectIsGuildBuffPropertyId when wp.IsGuildBuff => CreateInt32PropertyProxy(pid, 1),
                         ActionTargetTypePropertyId when wp.TargetType != 0 => CreateBitFieldPropertyProxy(pid, wp.TargetType),
                         SpellMetamagicFlagsPropId when wp.SpellMetamagicFlags.HasValue => CreateBitFieldPropertyProxy(pid, wp.SpellMetamagicFlags.Value),
@@ -2299,6 +3137,96 @@ internal static class Program
                     },
                     _ => null
                 };
+            });
+        }
+
+        private object CreateOnSpellEffectsArrayProxy(int[] effectDids)
+        {
+            Type propType = Sdk.GetType("VoK.Sdk.Properties.IProperty")!;
+            Type listType = typeof(List<>).MakeGenericType(propType);
+            object outerList = Activator.CreateInstance(listType)!;
+            MethodInfo add = listType.GetMethod("Add")!;
+
+            foreach (int effDid in effectDids)
+            {
+                object entryChildren = Activator.CreateInstance(listType)!;
+                add.Invoke(entryChildren, [CreateUInt32PropertyProxy(0x10000919u, unchecked((uint)effDid))]);
+                object entryArr = CreateProxy(Sdk.GetType("VoK.Sdk.Properties.IArrayProperty")!, (m, a) => m.Name switch
+                {
+                    "get_PropertyId" => 0x10000909u,
+                    "get_Properties" => entryChildren,
+                    "GetProperty" when a.Length == 1 && (uint)a[0]! == 0x10000919u => CreateUInt32PropertyProxy(0x10000919u, unchecked((uint)effDid)),
+                    "GetPropertyIdProperty" when a.Length == 1 && (uint)a[0]! == 0x10000919u => CreateUInt32PropertyProxy(0x10000919u, unchecked((uint)effDid)),
+                    _ => null
+                });
+                add.Invoke(outerList, [entryArr]);
+            }
+
+            return CreateProxy(Sdk.GetType("VoK.Sdk.Properties.IArrayProperty")!, (m, _) => m.Name switch
+            {
+                "get_PropertyId" => 0x10000A8Du,
+                "get_Properties" => outerList,
+                _ => null
+            });
+        }
+
+        private object CreateDirectEffectArrayProxy(uint arrayPropId, int[] effectDids)
+        {
+            Type propType = Sdk.GetType("VoK.Sdk.Properties.IProperty")!;
+            Type listType = typeof(List<>).MakeGenericType(propType);
+            object outerList = Activator.CreateInstance(listType)!;
+            MethodInfo add = listType.GetMethod("Add")!;
+            foreach (int effDid in effectDids)
+                add.Invoke(outerList, [CreateUInt32PropertyProxy(0x10000919u, unchecked((uint)effDid))]);
+
+            return CreateProxy(Sdk.GetType("VoK.Sdk.Properties.IArrayProperty")!, (m, _) => m.Name switch
+            {
+                "get_PropertyId" => arrayPropId,
+                "get_Properties" => outerList,
+                _ => null
+            });
+        }
+
+        private object CreateDirectDidArrayProxy(uint arrayPropId, uint[] dids)
+        {
+            Type propType = Sdk.GetType("VoK.Sdk.Properties.IProperty")!;
+            Type listType = typeof(List<>).MakeGenericType(propType);
+            object outerList = Activator.CreateInstance(listType)!;
+            MethodInfo add = listType.GetMethod("Add")!;
+            foreach (uint d in dids)
+                add.Invoke(outerList, [CreateUInt32PropertyProxy(0x100011AFu, d)]);
+
+            return CreateProxy(Sdk.GetType("VoK.Sdk.Properties.IArrayProperty")!, (m, _) => m.Name switch
+            {
+                "get_PropertyId" => arrayPropId,
+                "get_Properties" => outerList,
+                _ => null
+            });
+        }
+
+        private object CreateStringInfoPropertyProxy(uint propId, string text) =>
+            CreateProxy(Sdk.GetType("VoK.Sdk.Properties.IStringInfoProperty")!, (m, _) => m.Name switch
+            {
+                "get_PropertyId" => propId,
+                "get_Text" => text,
+                "GetText" => text,
+                _ => null
+            });
+
+        private object CreateSpellArrayProxy(uint[] spellDids)
+        {
+            Type propType = Sdk.GetType("VoK.Sdk.Properties.IProperty")!;
+            Type listType = typeof(List<>).MakeGenericType(propType);
+            object outerList = Activator.CreateInstance(listType)!;
+            MethodInfo add = listType.GetMethod("Add")!;
+            foreach (uint sDid in spellDids)
+                add.Invoke(outerList, [CreateUInt32PropertyProxy(0x100011AFu, sDid)]);
+
+            return CreateProxy(Sdk.GetType("VoK.Sdk.Properties.IArrayProperty")!, (m, _) => m.Name switch
+            {
+                "get_PropertyId" => 0x100011ADu,
+                "get_Properties" => outerList,
+                _ => null
             });
         }
 
@@ -2431,6 +3359,21 @@ internal static class Program
             });
             add.Invoke(list, [arrProp]);
 
+            if (CharacterBuildSpellDids.Count > 0)
+            {
+                object spellList = Activator.CreateInstance(listType)!;
+                foreach (uint sDid in CharacterBuildSpellDids)
+                    add.Invoke(spellList, [CreateUInt32PropertyProxy(0x100012E8u, sDid)]);
+
+                object spellArrProp = CreateProxy(Sdk.GetType("VoK.Sdk.Properties.IArrayProperty")!, (m, _) => m.Name switch
+                {
+                    "get_PropertyId" => 0x10001529u,
+                    "get_Properties" => spellList,
+                    _ => null
+                });
+                add.Invoke(list, [spellArrProp]);
+            }
+
             return CreateProxy(Sdk.GetType("VoK.Sdk.Properties.IPropertyCollection")!, (m, _) => m.Name switch
             {
                 "get_Properties" => list,
@@ -2470,6 +3413,15 @@ internal static class Program
             {
                 "get_PropertyId" => propId,
                 "get_DoubleValue" => (double?)value,
+                "get_Value" => (object)value,
+                _ => null
+            });
+
+        private object CreateFloatPropertyProxy(uint propId, float value) =>
+            CreateProxy(Sdk.GetType("VoK.Sdk.Properties.IFloatProperty")!, (m, _) => m.Name switch
+            {
+                "get_PropertyId" => propId,
+                "get_FloatValue" => (float?)value,
                 "get_Value" => (object)value,
                 _ => null
             });

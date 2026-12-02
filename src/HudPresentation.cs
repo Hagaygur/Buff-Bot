@@ -510,3 +510,236 @@ public static class HudPresentation
         return (clamped << 24) | (argb & 0x00FFFFFF);
     }
 }
+
+// Anti-jitter dynamic text fitter shared by DH 5 (Dear ImGui) and DH 4 (WinForms/GDI+).
+// Uses canonical digit replacement ('0'..'9' -> '8'), quantized 2.5% scale steps, immediate shrink
+// to prevent overflow, and a 5% upward hysteresis deadband so ticking timers produce 0.000 jitter.
+public sealed class DynamicTextFitter
+{
+    public const float DefaultMinScale = 0.62f;
+    public const float DefaultMaxScale = 1.0f;
+    public const float DefaultQuantStep = 0.025f;
+    public const float DefaultHysteresisUp = 0.05f;
+    private const int MaxTrackedSlots = 128;
+
+    private readonly Dictionary<string, float> _slotScales = new(StringComparer.Ordinal);
+
+    public static string CanonicalizeDigits(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+            return "";
+
+        bool hasNonEightDigit = false;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (c is >= '0' and <= '9' && c != '8')
+            {
+                hasNonEightDigit = true;
+                break;
+            }
+        }
+
+        if (!hasNonEightDigit)
+            return text;
+
+        return string.Create(text.Length, text, static (span, src) =>
+        {
+            for (int i = 0; i < src.Length; i++)
+            {
+                char c = src[i];
+                span[i] = c is >= '0' and <= '9' ? '8' : c;
+            }
+        });
+    }
+
+    public float ComputeScale(
+        string slotKey,
+        string? text,
+        float availableWidthPx,
+        Func<string, float, float> measureCanonicalWidthAtScale,
+        float minScale = DefaultMinScale,
+        float maxScale = DefaultMaxScale,
+        float quantStep = DefaultQuantStep,
+        float hysteresisUp = DefaultHysteresisUp)
+    {
+        ArgumentNullException.ThrowIfNull(measureCanonicalWidthAtScale);
+
+        float lo = float.IsFinite(minScale) ? Math.Clamp(minScale, 0.25f, 1.0f) : DefaultMinScale;
+        float hi = float.IsFinite(maxScale) ? Math.Clamp(maxScale, lo, 2.0f) : DefaultMaxScale;
+        float step = float.IsFinite(quantStep) && quantStep > 0.001f ? quantStep : DefaultQuantStep;
+        float hyst = float.IsFinite(hysteresisUp) && hysteresisUp >= 0.0f ? hysteresisUp : DefaultHysteresisUp;
+
+        string canonical = CanonicalizeDigits(text);
+        if (canonical.Length == 0 || !float.IsFinite(availableWidthPx) || availableWidthPx <= 0f)
+            return hi;
+
+        float baseW = measureCanonicalWidthAtScale(canonical, hi);
+        float rawTarget;
+        if (!float.IsFinite(baseW) || baseW <= availableWidthPx)
+        {
+            rawTarget = hi;
+        }
+        else
+        {
+            rawTarget = Math.Clamp((availableWidthPx / baseW) * hi, lo, hi);
+        }
+
+        float quantized = QuantizeDown(rawTarget, step, lo, hi);
+
+        // Verify fitted width against non-linear font hinting; step down until it fits or hits minScale.
+        int guard = 0;
+        while (quantized > lo + 0.0001f && guard++ < 24)
+        {
+            float w = measureCanonicalWidthAtScale(canonical, quantized);
+            if (!float.IsFinite(w) || w <= availableWidthPx + 0.01f)
+                break;
+            quantized = Math.Max(lo, QuantizeDown(quantized - step, step, lo, hi));
+        }
+
+        string key = string.IsNullOrEmpty(slotKey) ? "_default" : slotKey;
+        if (_slotScales.TryGetValue(key, out float prev))
+        {
+            prev = Math.Clamp(prev, lo, hi);
+            if (quantized < prev - 0.0001f)
+            {
+                // Shrink immediately to guarantee zero overflow.
+                _slotScales[key] = quantized;
+                return quantized;
+            }
+
+            if (quantized > prev + 0.0001f)
+            {
+                if (quantized >= prev + hyst - 0.0001f)
+                {
+                    _slotScales[key] = quantized;
+                    return quantized;
+                }
+
+                // Hold previous smaller scale inside the upward hysteresis deadband.
+                return prev;
+            }
+
+            return prev;
+        }
+
+        if (_slotScales.Count >= MaxTrackedSlots)
+            _slotScales.Clear();
+        _slotScales[key] = quantized;
+        return quantized;
+    }
+
+    public float FitFontSize(
+        string slotKey,
+        string? text,
+        float baseFontPx,
+        float availableWidthPx,
+        Func<string, float, float> measureAtFontPx,
+        float minScale = DefaultMinScale,
+        float quantStep = DefaultQuantStep,
+        float hysteresisUp = DefaultHysteresisUp)
+    {
+        ArgumentNullException.ThrowIfNull(measureAtFontPx);
+        if (!float.IsFinite(baseFontPx) || baseFontPx <= 1f)
+            return baseFontPx;
+
+        float scale = ComputeScale(
+            slotKey,
+            text,
+            availableWidthPx,
+            (canon, sc) => measureAtFontPx(canon, baseFontPx * sc),
+            minScale,
+            1.0f,
+            quantStep,
+            hysteresisUp);
+        return baseFontPx * scale;
+    }
+
+    public void Reset() => _slotScales.Clear();
+
+    private static float QuantizeDown(float value, float step, float minVal, float maxVal)
+    {
+        if (value >= maxVal - 0.0001f)
+            return maxVal;
+        if (value <= minVal + 0.0001f)
+            return minVal;
+
+        float steps = MathF.Floor((value + 0.0001f) / step);
+        return Math.Clamp(steps * step, minVal, maxVal);
+    }
+}
+
+// Ratchet width smoother for peripheral HUD boxes: expands immediately to fit new text,
+// shrinks only when canonical target width stays >= shrinkThresholdPx smaller for >= shrinkDelaySeconds
+// (or when styleKey changes / viewport shrinks maxWidth).
+public sealed class RatchetWidthSmoother
+{
+    public const float DefaultShrinkThresholdPx = 12f;
+    public const double DefaultShrinkDelaySeconds = 1.2;
+
+    private int _lastStyleKey = int.MinValue;
+    private float _currentWidth;
+    private double _shrinkCandidateSince = double.NegativeInfinity;
+
+    public float Update(
+        int styleKey,
+        float targetWidthPx,
+        float minWidthPx,
+        float maxWidthPx,
+        double nowSeconds,
+        float shrinkThresholdPx = DefaultShrinkThresholdPx,
+        double shrinkDelaySeconds = DefaultShrinkDelaySeconds)
+    {
+        float hi = Math.Max(1f, float.IsFinite(maxWidthPx) ? maxWidthPx : 600f);
+        float lo = Math.Clamp(float.IsFinite(minWidthPx) ? minWidthPx : 100f, 1f, hi);
+        float target = Math.Clamp(float.IsFinite(targetWidthPx) ? targetWidthPx : lo, lo, hi);
+        double now = double.IsFinite(nowSeconds) ? nowSeconds : 0.0;
+
+        if (_lastStyleKey != styleKey || _currentWidth <= 0f)
+        {
+            _lastStyleKey = styleKey;
+            _currentWidth = target;
+            _shrinkCandidateSince = double.NegativeInfinity;
+            return _currentWidth;
+        }
+
+        // Always clamp immediately if viewport maxWidth shrunk.
+        if (_currentWidth > hi)
+            _currentWidth = hi;
+
+        if (target >= _currentWidth - 0.01f)
+        {
+            _currentWidth = target;
+            _shrinkCandidateSince = double.NegativeInfinity;
+            return _currentWidth;
+        }
+
+        float delta = _currentWidth - target;
+        if (delta < shrinkThresholdPx)
+        {
+            _shrinkCandidateSince = double.NegativeInfinity;
+            return _currentWidth;
+        }
+
+        if (!double.IsFinite(_shrinkCandidateSince))
+        {
+            _shrinkCandidateSince = now;
+            return _currentWidth;
+        }
+
+        if ((now - _shrinkCandidateSince) >= shrinkDelaySeconds)
+        {
+            _currentWidth = target;
+            _shrinkCandidateSince = double.NegativeInfinity;
+        }
+
+        return _currentWidth;
+    }
+
+    public void Reset()
+    {
+        _lastStyleKey = int.MinValue;
+        _currentWidth = 0f;
+        _shrinkCandidateSince = double.NegativeInfinity;
+    }
+}

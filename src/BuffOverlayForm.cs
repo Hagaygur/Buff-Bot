@@ -37,8 +37,11 @@ public sealed class BuffOverlayForm : Form
     private readonly Action<double, double> _onPositionCommitted;
     private readonly Action? _onCancelCastAll;
     private readonly int _ownerThreadId = Environment.CurrentManagedThreadId;
+    private readonly DynamicTextFitter _textFitter = new();
 
     private HudRenderFrame _frame;
+    private HudDisplayStyle _lastFittedStyle;
+    private int _lastFittedFontPx;
     private bool _preFightArmed;
     private bool _castSequenceActive;
     private bool _demoMode;
@@ -237,6 +240,12 @@ public sealed class BuffOverlayForm : Form
             punctuationWidthPx: punctWidth);
 
         _frame = nextFrame;
+        if (_lastFittedStyle != nextFrame.Style || _lastFittedFontPx != nextFrame.FontSizePixels)
+        {
+            _lastFittedStyle = nextFrame.Style;
+            _lastFittedFontPx = nextFrame.FontSizePixels;
+            _textFitter.Reset();
+        }
         OverlayLayoutMetrics nextLayout = ComputeLayout(nextFrame);
         _layout = nextLayout;
 
@@ -434,9 +443,6 @@ public sealed class BuffOverlayForm : Form
         int fontPx = Math.Clamp(_frame.FontSizePixels, HudPresentation.MinFontSizePixels, HudPresentation.MaxFontSizePixels);
         float subFontPx = Math.Max(9f, fontPx * 0.78f);
 
-        using var titleFont = new Font("Segoe UI Semibold", fontPx, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var timerFont = new Font("Consolas", fontPx, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var subFont = new Font("Segoe UI", subFontPx, FontStyle.Regular, GraphicsUnit.Pixel);
         using var primaryBrush = new SolidBrush(primaryText);
         using var accentBrush = new SolidBrush(accentColor);
         using var mutedBrush = new SolidBrush(mutedText);
@@ -454,7 +460,7 @@ public sealed class BuffOverlayForm : Form
             Alignment = StringAlignment.Far
         };
 
-        g.DrawString(_frame.PrimaryTitle, titleFont, primaryBrush, _layout.TitleRect, titleFormat);
+        DrawFittedString(g, "pill.title", _frame.PrimaryTitle, "Segoe UI Semibold", fontPx, FontStyle.Bold, primaryBrush, _layout.TitleRect, titleFormat, minScale: 0.65f);
 
         // Micro-radial track + clockwise progress arc inside fixed 16px slot (0.000 px jitter).
         if (_layout.RingRect.Width > 0f && _layout.RingRect.Height > 0f)
@@ -470,8 +476,8 @@ public sealed class BuffOverlayForm : Form
             }
         }
 
-        g.DrawString(_frame.PrimaryTimerText, timerFont, accentBrush, _layout.CountdownSlotRect, timerFormat);
-        g.DrawString(_frame.SecondaryLine, subFont, mutedBrush, _layout.SecondaryRect, titleFormat);
+        DrawFittedString(g, "pill.timer", _frame.PrimaryTimerText, "Consolas", fontPx, FontStyle.Bold, accentBrush, _layout.CountdownSlotRect, timerFormat, minScale: 0.65f);
+        DrawFittedString(g, "pill.sub", _frame.SecondaryLine, "Segoe UI", subFontPx, FontStyle.Regular, mutedBrush, _layout.SecondaryRect, titleFormat, minScale: 0.65f);
     }
 
     private void PaintRadialRing(Graphics g, Color primaryText, Color mutedText, Color accentColor)
@@ -499,9 +505,6 @@ public sealed class BuffOverlayForm : Form
             g.DrawEllipse(warnPen, arcRect);
         }
 
-        using var timerFont = new Font("Consolas", timerFontPx, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var titleFont = new Font("Segoe UI Semibold", fontPx, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var subFont = new Font("Segoe UI", subFontPx, FontStyle.Regular, GraphicsUnit.Pixel);
         using var primaryBrush = new SolidBrush(primaryText);
         using var accentBrush = new SolidBrush(accentColor);
         using var mutedBrush = new SolidBrush(mutedText);
@@ -527,9 +530,15 @@ public sealed class BuffOverlayForm : Form
                     ? string.Create(CultureInfo.InvariantCulture, $"+{_frame.ExtraQueueCount} more")
                     : (_frame.IsAmbientHealthy ? "Next refresh" : _frame.SecondaryLine)));
 
-        g.DrawString(_frame.PrimaryTimerText, timerFont, accentBrush, _layout.RingRect, centerFmt);
-        g.DrawString(_frame.PrimaryTitle, titleFont, primaryBrush, _layout.TitleRect, leftFmt);
-        g.DrawString(subtitle, subFont, mutedBrush, _layout.SecondaryRect, leftFmt);
+        // Fit inside-ring timer text to inscribed chord width so it never touches the circle stroke.
+        float innerRadius = Math.Max(8f, (arcRect.Width * 0.5f) - 3f);
+        float chordW = innerRadius * 1.68f;
+        float centerX = _layout.RingRect.X + (_layout.RingRect.Width * 0.5f);
+        RectangleF timerChordRect = new(centerX - (chordW * 0.5f), arcRect.Y + 2f, chordW, Math.Max(10f, arcRect.Height - 4f));
+
+        DrawFittedString(g, "radial.timer", _frame.PrimaryTimerText, "Consolas", timerFontPx, FontStyle.Bold, accentBrush, timerChordRect, centerFmt, minScale: 0.50f);
+        DrawFittedString(g, "radial.title", _frame.PrimaryTitle, "Segoe UI Semibold", fontPx, FontStyle.Bold, primaryBrush, _layout.TitleRect, leftFmt, minScale: 0.65f);
+        DrawFittedString(g, "radial.sub", subtitle, "Segoe UI", subFontPx, FontStyle.Regular, mutedBrush, _layout.SecondaryRect, leftFmt, minScale: 0.65f);
     }
 
     private void PaintChipStrip(Graphics g, Color primaryText, Color mutedText)
@@ -543,9 +552,8 @@ public sealed class BuffOverlayForm : Form
         float padX = 12f;
         float padY = 8f;
         float gap = 6f;
+        float chipFontPx = Math.Max(10f, fontPx * 0.88f);
 
-        using var labelFont = new Font("Segoe UI Semibold", Math.Max(10f, fontPx * 0.88f), FontStyle.Bold, GraphicsUnit.Pixel);
-        using var timerFont = new Font("Consolas", Math.Max(10f, fontPx * 0.88f), FontStyle.Bold, GraphicsUnit.Pixel);
         using var primaryBrush = new SolidBrush(primaryText);
         using var chipBgBrush = new SolidBrush(Color.FromArgb(40, 255, 255, 255));
         using var leftFmt = new StringFormat(StringFormatFlags.NoWrap)
@@ -575,11 +583,11 @@ public sealed class BuffOverlayForm : Form
                 g.DrawPath(borderPen, chipPath);
             }
 
-            var textRect = new RectangleF(x + 6f, padY, chipWidth - slotWidth - 10f, chipHeight);
+            var textRect = new RectangleF(x + 6f, padY, Math.Max(16f, chipWidth - slotWidth - 10f), chipHeight);
             var timerRect = new RectangleF(x + chipWidth - slotWidth - 4f, padY, slotWidth, chipHeight);
             using var accentBrush = new SolidBrush(chipAccent);
-            g.DrawString(chip.Label, labelFont, primaryBrush, textRect, leftFmt);
-            g.DrawString(chip.TimerText, timerFont, accentBrush, timerRect, rightFmt);
+            DrawFittedString(g, string.Create(CultureInfo.InvariantCulture, $"strip.chip.{i}"), chip.Label, "Segoe UI Semibold", chipFontPx, FontStyle.Bold, primaryBrush, textRect, leftFmt, minScale: 0.65f);
+            DrawFittedString(g, string.Create(CultureInfo.InvariantCulture, $"strip.timer.{i}"), chip.TimerText, "Consolas", chipFontPx, FontStyle.Bold, accentBrush, timerRect, rightFmt, minScale: 0.65f);
         }
     }
 
@@ -599,7 +607,6 @@ public sealed class BuffOverlayForm : Form
         using var path = CreateRoundedRect(r, 4f);
         using var fillBrush = new SolidBrush(fill);
         using var pen = new Pen(border, 1f);
-        using var font = new Font("Segoe UI Semibold", Math.Max(9f, _frame.FontSizePixels * 0.78f), FontStyle.Bold, GraphicsUnit.Pixel);
         using var textBrush = new SolidBrush(text);
         using var fmt = new StringFormat(StringFormatFlags.NoWrap)
         {
@@ -609,7 +616,48 @@ public sealed class BuffOverlayForm : Form
 
         g.FillPath(fillBrush, path);
         g.DrawPath(pen, path);
-        g.DrawString(label, font, textBrush, r, fmt);
+        RectangleF inner = RectangleF.Inflate(r, -2f, -1f);
+        DrawFittedString(g, "prep.btn", label, "Segoe UI Semibold", Math.Max(9f, _frame.FontSizePixels * 0.78f), FontStyle.Bold, textBrush, inner, fmt, minScale: 0.65f);
+    }
+
+    private void DrawFittedString(
+        Graphics g,
+        string slotKey,
+        string? text,
+        string fontFamily,
+        float baseFontPx,
+        FontStyle fontStyle,
+        Brush brush,
+        RectangleF rect,
+        StringFormat format,
+        float minScale = 0.65f)
+    {
+        if (string.IsNullOrEmpty(text) || rect.Width <= 1f || rect.Height <= 1f)
+            return;
+
+        float fittedPx = _textFitter.FitFontSize(
+            slotKey,
+            text,
+            baseFontPx,
+            Math.Max(4f, rect.Width - 2f),
+            (canon, px) =>
+            {
+                using var probeFont = new Font(fontFamily, Math.Max(6f, px), fontStyle, GraphicsUnit.Pixel);
+                return g.MeasureString(canon, probeFont, int.MaxValue, StringFormat.GenericTypographic).Width + 2f;
+            },
+            minScale: minScale);
+
+        using var fittedFont = new Font(fontFamily, Math.Max(6f, fittedPx), fontStyle, GraphicsUnit.Pixel);
+        GraphicsState saved = g.Save();
+        try
+        {
+            g.SetClip(rect, CombineMode.Intersect);
+            g.DrawString(text, fittedFont, brush, rect, format);
+        }
+        finally
+        {
+            g.Restore(saved);
+        }
     }
 
     private void ApplyPositionFromNormalized(double nx, double ny)

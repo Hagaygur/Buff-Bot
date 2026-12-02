@@ -1,4 +1,4 @@
-# Buff Bot (`VoK.BuffBot`) — `v1.1.1`
+# Buff Bot (`VoK.BuffBot`) — `v1.2.1`
 
 **Set up your buffs once. Stay buffed without babysitting your buff bar.**
 
@@ -60,20 +60,29 @@ If your character has the **Extend Spell** feat, you can control Extend per trac
 
 ---
 
-## GCD + Casting Animation Awareness, `0.5s` Retry-Until-DH-Confirms, & Instant Hard-Stop
+## Event-Driven Buff Tracking, Per-Spell Server Cooldowns, & Instant Hard-Stop
 
-DDO's actual cast pacing varies widely between Quickened spells, unquickened spells, scrolls/wands, clickies, and server latency. Buff Bot `v1.1.0` combines live DDO telemetry with confirmation-driven retries and strict player-control safety:
+DDO's actual cast pacing varies widely between Quickened spells, unquickened spells, scrolls/wands, clickies, and server latency. Buff Bot `v1.2.0` pairs zero-polling event-driven effect tracking with official DH 5 per-spell server cooldown telemetry, confirmation-driven priority retries, and managed player-control hard-stops:
 
-### 1. Live DDO GCD & Casting Animation Telemetry
-Buff Bot reads DDO's live player state every poll cycle:
+### 1. Zero-Polling Event-Driven Active Effects, `.dat` SLA/Feat/Toggle Resolution, & Dynamic Text Fit
+- **Resilient Character-Attach Seed (Zero Steady-State Polling)**: Calls `GetActiveEffects()` on character login/attach (with up to 3 startup checks spaced `>= 1.0s` only while the effect table is still empty) and **never polls `GetActiveEffects()`** on subsequent `200ms`/`100ms` ticks.
+- **Exact Relative `ApplicationTimestamp` & Instantaneous-Effect Semantics**: Maintains active buff state strictly from `OnEffectExpress`, `OnEffectUpdateDuration` (including pause/unpause), `OnEffectAblativeUse`, `OnEffectDialog`, and `OnEffectSuppress` using DDO's relative `ApplicationTimestamp` (`<= 0` elapsed offset on zone-in, never subtracting `GetServerTimestamp()`), negative-duration permanent detection, and `0x10000A46` (`Effect_IsInstantaneous`) one-shot filtering.
+- **Multi-Source `.dat` Recipe, SLA, Wrapper, Multi-Choice, & Toggle Tracking**: Follows `0x10001AE9` (`Usage_Usable_m_didAction`), `0x100011AF` (`Spell`), `0x100011CB` (`Spell_Master`), `0x100011AD` (`Spell_Array`), `0x10002CB2` (`Spell_Choice_Array`), `0x10005CFD`/`0x10005CFB`/`0x10001801` (Enhancement/Feat), `0x10001809` (`Feat_BaseFeat`), and `0x1000354D`/`0x100087D6` (`GrantedSpell` / `GrantedSpells_Array`) — preserving active SLA outer `ResolvedActionDid`, `SpCost`, and primary `Timer1` while harvesting `GrantedEffectDids` (`0x10000A8D`, `0x10001D75`, `0x10000A1C`), hydrating non-metamagic `0x10001D47` (`TogglePropertyId`) on `selfEntity` so active Mantles/Stances/Imbues/Shrouds are never toggled OFF, and falling back to `ICharacter.Properties` (`0x100012E8`, `0x100025BD`, `0x10001891`, `0x10001529`) when `GetSpellbooks()` is empty mid-session.
+- **Jitter-Free Dynamic Text Fit (`DynamicTextFitter` & `RatchetWidthSmoother`)**: Uses canonical `'8'`-digit width measurement (`0.000 px` countdown jitter), `2.5%` quantized scale steps, `5%` upward hysteresis deadband, 1:1 `font.CalcTextSizeA` + `PushClipRect` in DH 5 ImGui and GDI+ clipping in DH 4, `>= 1.2s` ratchet width smoothing, and DPI-aware 2-digit `Bar`/`Slot` steppers.
+- **Bounded Static Effect Weenie Cache & Event-Driven Hotbars**: Caches effect static info (`Name`, `0x100018AA` `Name_Qualified`, `0x10000A49` harmful, `0x1000B046` guild, `0x10000A46` instantaneous, base duration) up to `1024` entries without negative-cache poisoning, and refreshes DH 5 hotbars strictly on `OnHotbarChange` / attach.
+
+### 2. Official DH 5 Per-Spell Server Cooldowns & Cast Telemetry
+Buff Bot resolves each action's 3 cooldown timer property IDs (`0x10001DCA`, `0x10001DC6`, `0x10001DC7`) once per DID (with strict **Item `0x10001AE9` -> Item's `Spell_Master` -> `Spell_Master` `0x100011CB` -> Base -> Feat** precedence, including item hotbar shortcuts `ShortcutType == 2`), hydrates them in a single `UpdateProperties` call alongside live cast telemetry, and computes `max(t1, t2, t3)` directly in **server time** (`endsAt - GetServerTimestamp()`, `<= 0.05s` epsilon):
+- **3-Way Cooldown Distinction (`NotOnCharacter` / `Present` / `ReadFailed`)**: Distinguishes an absent/expired timer (`Ready`) from a failed or unhydrated read (`CooldownUnreadable` / `"CD?"`), never treating unreadable cooldowns as ready.
 - **Spell & Action Global Cooldown timers**: `0x10001DCE` (`SpellGlobalCooldownTimerPropId`) and `0x10001DCF` (`ActionGlobalCooldownTimerPropId`).
 - **Casting & Action Stages**: `Spell_CastStage` (`0x10000B7B`) and `Action_CurrentEffectStage` (`0x10001A79`).
 - **Progress Bars**: `OnProgressStart` and `OnProgressStop` events (with a 10-second safety cap).
 - **Optional Local Pacing Floors**: Driven directly by DDO's live server cooldown timers (`Timer1`/`Timer2`/`Timer3`), casting stages, and progress bars with `GlobalCooldownFloorSeconds` (`0.0s` default) and `CastAnimationDelaySeconds` (`0.0s` default; tune manually if desired, plus optional per-buff overrides).
 
-### 2. `0.5s` Retry-Until-Dungeon-Helper-Confirms
+### 3. Priority Re-Evaluation & `0.5s` Retry-Until-Dungeon-Helper-Confirms
 During `Cast All` / `Cast Category`, Buff Bot never assumes a hotbar click succeeded on the first try if your previous animation was still finishing:
-- It dispatches the current buff and retries every **`0.5s`** (`CastRetryIntervalSeconds`, configurable `0.25s`–`2.0s`) until **Dungeon Helper confirms the cast was actually clicked, started, or landed** via any of:
+- It always re-checks the **most urgent ready buff** in priority order (`Core` > armed `Pre-Fight` > `Secondary`) on every tick, so if a Core buff expires while an Optional buff is retrying, the Core buff fires immediately without waiting on the Optional buff's retry timer.
+- For the top urgent buff, it retries every **`0.5s`** (`CastRetryIntervalSeconds`, configurable `0.25s`–`2.0s`) until **Dungeon Helper confirms the cast was actually clicked, started, or landed** via any of:
   - `OnHotbarUsage` (matching slot)
   - `OnRunScript`
   - `OnProgressStart`
@@ -82,8 +91,8 @@ During `Cast All` / `Cast Category`, Buff Bot never assumes a hotbar click succe
 - Once confirmed, Buff Bot advances smoothly to the next buff after the cast animation and GCD clear.
 - **Bounded Retry Cap (`MaxRetriesPerBuff = 10`)**: If a buff is uncastable (e.g., missing spell components, silenced, or blocked), it skips cleanly after 10 attempts (`5.0s` at `0.5s`) and continues to the rest of your queue instead of hanging.
 
-### 3. Instant Hard-Stop on User Action (`StopCastAllOnUserAction = true`)
-You are always in immediate control. Any running `Cast All` / `Cast Category` sequence stops **instantly** the moment you:
+### 4. Instant Hard-Stop on User Action (`StopCastAllOnUserAction = true`)
+You are always in immediate control. On DH 5, all movement/combat detection is **100% managed event-driven** (`OnUserInput`, `OnUserInputState(InputState.Pressed)`, `KeyDown`, and unsolicited `OnHotbarUsage` — zero native movement memory polling). Any running `Cast All` / `Cast Category` sequence stops **instantly** the moment you:
 - Move (`W`/`A`/`S`/`D`, strafing, or turning) or hold attack
 - Click any other hotbar button
 - Press `Escape` or any other non-Buff-Bot key
@@ -250,6 +259,12 @@ py -3 -m unittest discover -s ci -p "test_*.py" -v
 
 ## Release History
 
+- **`v1.2.1`** — **Active-Buff Duration Math Fix, Multi-Source `.dat` SLA/Feat/Toggle Tracking, & Jitter-Free Dynamic Text Fit**:
+  - Fixed active-buff remaining-time math across DH 5 and DH 4 (`BuildObservationFromExpress`, `BuildObservationFromDialog`, `ReadActiveEffectsFromSdk`) so relative/zone-in `ApplicationTimestamp` values never subtract `GetServerTimestamp()`, negative durations mark permanent buffs cleanly, `0x10000A46` (`Effect_IsInstantaneous`) one-shot sub-effects never latch as permanent buffs, and empty startup attach retries up to 3 times (`>= 1.0s` apart).
+  - Added multi-source `.dat` metadata resolution across Alchemist recipes (`0x100011AF`), `Spell_Array` (`0x100011AD`) & `Spell_Choice_Array` (`0x10002CB2`), active SLAs & feat wrappers (`0x1000354D`, `0x100087D6`, `0x10001809`), `OnSpell`/`OnExecution`/`OnUse` granted effects (`0x10000A8D`, `0x10001D75`, `0x10000A1C`), active non-metamagic Toggle/Stance/Imbue/Shroud/Mantle entity protection (`0x10001D47`), `0x100018AA` (`Name_Qualified`) text resolution, and `ICharacter.Properties` spellbook fallback (`0x100012E8`, `0x100025BD`, `0x10001891`, `0x10001529`).
+  - Added `DynamicTextFitter` + `RatchetWidthSmoother` across DH 5 ImGui (`font.CalcTextSizeA` 1:1 with `dl.AddText` + `PushClipRect`, zero `ImGui.PushFont` calls, DPI-aware 2-digit `Bar`/`Slot` steppers) and DH 4 WinForms/GDI+ overlays (`0.000 px` countdown jitter, zero bounding-box overflow).
+- **`v1.2.0`** — **DH 5 Native Movement Crash Fix, Zero-Polling Event-Driven Active Effects, & Official DH 5 Per-Spell Cooldown Spec**:
+  - Eliminated all native movement/attack memory getters (`RunningForward..StrafeRight`, `IsHeldAttack`) in DH 5 in favor of 100% managed input events (`OnUserInput`, `OnUserInputState`, `KeyDown`, `OnHotbarUsage`), replaced per-tick `GetActiveEffects()` / `GetHotbarMap()` polling with event-driven maintenance + bounded `1024`-entry static weenie cache, and implemented the 3-timer DH 5 server cooldown spec (`ServerTimerObservation`, `CooldownUnreadable` / `"CD?"`, priority re-evaluation on retry, schema v2 `0.0s` default pacing floors).
 - **`v1.1.1`** — **Official DH 5 Community Entitlement & Signed 8-File Bundle**:
   - Bundled official Dungeon Helper 5 Community Entitlement (`DH-COMMUNITY-BUFF BOT-20261201`) and detached signature (`Buff Bot.entitlement` + `Buff Bot.entitlement.sig`) into the 8-file signed DH 5 plugin archive verified by `PluginTrustGate`.
   - Updated `PluginId` to the official assigned GUID `2b33003c-5e26-40b2-9097-b14c2e7c66ca` across DH 4, DH 5, smoke tests, and documentation.

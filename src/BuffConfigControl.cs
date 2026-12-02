@@ -13,6 +13,8 @@ public sealed class BuffConfigControl : UserControl
     private readonly Action<bool> _setOverlayDemoMode;
     private readonly Action<bool> _setOverlayEditMode;
     private readonly int _ownerThreadId = Environment.CurrentManagedThreadId;
+    private readonly DynamicTextFitter _textFitter = new();
+    private readonly Dictionary<string, Font> _fittedLabelFonts = new(StringComparer.Ordinal);
 
     private bool _suppressUiEvents;
     private Settings _currentSettings;
@@ -127,15 +129,44 @@ public sealed class BuffConfigControl : UserControl
         _cmbTheme = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 148, Location = new Point(396, 6) };
         foreach (var palette in UiThemePalette.All)
             _cmbTheme.Items.Add(palette.DisplayName);
-        _lblStatus = new Label { AutoSize = false, Location = new Point(10, 34), Size = new Size(534, 18), Text = _currentSnapshot.StatusLine };
+        _lblStatus = new Label
+        {
+            AutoSize = false,
+            AutoEllipsis = true,
+            Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+            Location = new Point(10, 34),
+            Size = new Size(534, 18),
+            Text = _currentSnapshot.StatusLine
+        };
 
         _headerPanel.Controls.AddRange([_chkEnabled, _btnCastNext, _btnCastAll, _btnArmPrep, _btnSnooze, _cmbTheme, _lblStatus]);
 
         // Footer quick-command bar
         _footerPanel = new Panel { Dock = DockStyle.Bottom, Height = 52, Padding = new Padding(10, 6, 10, 6) };
-        _txtCommand = new TextBox { Location = new Point(10, 6), Width = 420, PlaceholderText = "/bb status | cast | castall [core|opt|prep] | stop | delay <s|gcd <s> ..." };
-        _btnRunCommand = new Button { Text = "Run", Size = new Size(70, 23), Location = new Point(436, 5), FlatStyle = FlatStyle.Flat };
-        _lblCommandOutput = new Label { AutoSize = false, Location = new Point(10, 31), Size = new Size(520, 18), Text = "Ready." };
+        _txtCommand = new TextBox
+        {
+            Location = new Point(10, 6),
+            Width = 420,
+            Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+            PlaceholderText = "/bb status | cast | castall [core|opt|prep] | stop | delay <s|gcd <s> ..."
+        };
+        _btnRunCommand = new Button
+        {
+            Text = "Run",
+            Size = new Size(70, 23),
+            Location = new Point(436, 5),
+            Anchor = AnchorStyles.Top | AnchorStyles.Right,
+            FlatStyle = FlatStyle.Flat
+        };
+        _lblCommandOutput = new Label
+        {
+            AutoSize = false,
+            AutoEllipsis = true,
+            Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+            Location = new Point(10, 31),
+            Size = new Size(520, 18),
+            Text = "Ready."
+        };
         _footerPanel.Controls.AddRange([_txtCommand, _btnRunCommand, _lblCommandOutput]);
 
         // Tabs
@@ -338,7 +369,7 @@ public sealed class BuffConfigControl : UserControl
         _currentSettings = settings;
         bool seqActive = snapshot.CastSequence is { Active: true };
         _btnCastAll.Text = seqActive ? "Stop" : "Cast All";
-        _lblStatus.Text = seqActive ? snapshot.CastSequence!.StatusText : snapshot.StatusLine;
+        SetFittedLabelText(_lblStatus, "cfg.status", seqActive ? snapshot.CastSequence!.StatusText : snapshot.StatusLine);
         UpdateExtendEditorUi();
         RefreshBuffListView();
     }
@@ -388,7 +419,7 @@ public sealed class BuffConfigControl : UserControl
         if (!IsHandleCreated && Environment.CurrentManagedThreadId != _ownerThreadId)
             return;
 
-        _lblCommandOutput.Text = message;
+        SetFittedLabelText(_lblCommandOutput, "cfg.cmdout", message);
     }
 
     private void WireEvents()
@@ -971,5 +1002,50 @@ public sealed class BuffConfigControl : UserControl
     {
         decimal dec = (decimal)Math.Clamp(value, (double)control.Minimum, (double)control.Maximum);
         control.Value = dec;
+    }
+
+    private void SetFittedLabelText(Label label, string slotKey, string text)
+    {
+        string safe = text ?? "";
+        label.Text = safe;
+
+        float availW = Math.Max(60f, label.ClientSize.Width - 4f);
+        float basePt = Font.Size;
+        float fittedPt = _textFitter.FitFontSize(
+            slotKey,
+            safe,
+            basePt,
+            availW,
+            (canon, pt) =>
+            {
+                using var probe = new Font(Font.FontFamily, Math.Max(6.5f, pt), Font.Style, GraphicsUnit.Point);
+                return TextRenderer.MeasureText(canon, probe, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
+            },
+            minScale: 0.65f);
+
+        float roundedPt = MathF.Round(fittedPt * 4f) * 0.25f;
+        if (!_fittedLabelFonts.TryGetValue(slotKey, out var cached) || Math.Abs(cached.Size - roundedPt) > 0.05f)
+        {
+            var nextFont = new Font(Font.FontFamily, Math.Max(6.5f, roundedPt), Font.Style, GraphicsUnit.Point);
+            label.Font = nextFont;
+            if (cached is not null)
+                cached.Dispose();
+            _fittedLabelFonts[slotKey] = nextFont;
+        }
+        else if (!ReferenceEquals(label.Font, cached))
+        {
+            label.Font = cached;
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            foreach (var font in _fittedLabelFonts.Values)
+                font.Dispose();
+            _fittedLabelFonts.Clear();
+        }
+        base.Dispose(disposing);
     }
 }

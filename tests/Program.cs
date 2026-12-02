@@ -29,6 +29,8 @@ internal static class Program
             RunExtendMetamagicTests();
             RunSingleButtonCastAllTests();
             RunClosestToRefreshAndRadialHudTests();
+            RunCooldownSpecAndMigrationTests();
+            RunV121ActiveBuffAndDynamicTextFitterTests();
 
             string? contractPath = null;
             for (int i = 0; i < args.Length - 1; i++)
@@ -1622,5 +1624,386 @@ internal static class Program
             baselineRadialSlotW ??= rf.CountdownSlotWidthPx;
             CheckEqual(rf.CountdownSlotWidthPx, baselineRadialSlotW.Value, $"RadialRing CountdownSlotWidthPx zero jitter at {rem}s");
         }
+    }
+
+    private static void RunCooldownSpecAndMigrationTests()
+    {
+        // 1. Default global pacing floors are 0.0 + schema v2 migration rules
+        var fresh = new Settings();
+        CheckEqual(fresh.GlobalCooldownFloorSeconds, 0.0, "DefaultGlobalCooldownFloorSeconds == 0.0");
+        CheckEqual(fresh.CastAnimationDelaySeconds, 0.0, "DefaultCastAnimationDelaySeconds == 0.0");
+        CheckEqual(fresh.CooldownTimingSchemaVersion, Settings.CurrentCooldownTimingSchemaVersion, "CooldownTimingSchemaVersion defaults to 2");
+        CheckEqual(fresh.Copy().CooldownTimingSchemaVersion, Settings.CurrentCooldownTimingSchemaVersion, "Settings.Copy preserves CooldownTimingSchemaVersion");
+
+        string tmpDir = Path.Combine(Path.GetTempPath(), "bb-v120-migration-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new SettingsStore(tmpDir);
+
+            // Legacy v1.1.1 JSON without CooldownTimingSchemaVersion with default 1.0/1.25 -> migrates to 0.0/0.0
+            File.WriteAllText(store.ConfigPath, """
+            {
+              "PluginEnabled": true,
+              "GlobalCooldownFloorSeconds": 1.0,
+              "CastAnimationDelaySeconds": 1.25
+            }
+            """);
+            Settings migratedLegacy = store.Load();
+            CheckEqual(migratedLegacy.GlobalCooldownFloorSeconds, 0.0, "Legacy 1.0 GlobalCooldownFloorSeconds migrates to 0.0");
+            CheckEqual(migratedLegacy.CastAnimationDelaySeconds, 0.0, "Legacy 1.25 CastAnimationDelaySeconds migrates to 0.0");
+            CheckEqual(migratedLegacy.CooldownTimingSchemaVersion, 2, "Migrated settings stamped with CooldownTimingSchemaVersion = 2");
+
+            // Legacy JSON with custom user values (0.75 / 0.65) -> preserved untouched!
+            File.WriteAllText(store.ConfigPath, """
+            {
+              "PluginEnabled": true,
+              "GlobalCooldownFloorSeconds": 0.75,
+              "CastAnimationDelaySeconds": 0.65
+            }
+            """);
+            Settings preservedCustom = store.Load();
+            CheckEqual(preservedCustom.GlobalCooldownFloorSeconds, 0.75, "Legacy custom GlobalCooldownFloorSeconds (0.75) preserved");
+            CheckEqual(preservedCustom.CastAnimationDelaySeconds, 0.65, "Legacy custom CastAnimationDelaySeconds (0.65) preserved");
+            CheckEqual(preservedCustom.CooldownTimingSchemaVersion, 2, "Custom legacy profile stamped with schema v2");
+
+            // Explicit schema v1 JSON with 1.0/1.25 -> migrates to 0.0/0.0
+            File.WriteAllText(store.ConfigPath, """
+            {
+              "PluginEnabled": true,
+              "CooldownTimingSchemaVersion": 1,
+              "GlobalCooldownFloorSeconds": 1.0,
+              "CastAnimationDelaySeconds": 1.25
+            }
+            """);
+            Settings migratedV1 = store.Load();
+            CheckEqual(migratedV1.GlobalCooldownFloorSeconds, 0.0, "Schema v1 default 1.0 migrates to 0.0");
+            CheckEqual(migratedV1.CastAnimationDelaySeconds, 0.0, "Schema v1 default 1.25 migrates to 0.0");
+
+            // Explicit schema v2 JSON where user intentionally set 1.0/1.25 -> preserved!
+            migratedV1.GlobalCooldownFloorSeconds = 1.0;
+            migratedV1.CastAnimationDelaySeconds = 1.25;
+            store.Save(migratedV1);
+            Settings intentionalV2 = store.Load();
+            CheckEqual(intentionalV2.GlobalCooldownFloorSeconds, 1.0, "Schema v2 intentional 1.0 preserved across reload");
+            CheckEqual(intentionalV2.CastAnimationDelaySeconds, 1.25, "Schema v2 intentional 1.25 preserved across reload");
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
+
+        // 2. 3-way ServerTimerObservation (NotOnCharacter / Present / ReadFailed), max(t1,t2,t3), 0.05s epsilon & CooldownUnreadable ("CD?")
+        var tracker = new BuffCooldownTracker { RequireHydratedTimers = true };
+        var engine = new BuffQueueEngine();
+        var settings = new Settings();
+
+        const uint t1 = 0x10001F2Cu;
+        const uint t2 = 0x10001DCEu;
+        const uint t3 = 0x10001DCFu;
+
+        var buffHaste = new BuffDefinition("haste", "Haste", BuffCategory.Essential, Hotbar: 1, Slot: 1, ActionDid: 0x70000678u);
+        var buffUnreadableMeta = new BuffDefinition("broken", "Broken Slot", BuffCategory.Essential, Hotbar: 1, Slot: 2);
+        var metaMap = new Dictionary<string, ResolvedBuffActionMeta>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["haste"] = new(0x70000678u, CooldownTimerPropIds: [t1, t2, t3], KnownCooldownSeconds: 12.0),
+            ["broken"] = new(0u, MetadataReadFailed: true)
+        };
+
+        // Before first hydration: RequireHydratedTimers=true -> Haste is CooldownUnreadable (NEVER Ready!)
+        var snapUnhydrated = engine.Evaluate([buffHaste, buffUnreadableMeta], Array.Empty<ActiveBuffObservation>(), settings, tracker, false, false, 10.0, metaMap);
+        CheckEqual(snapUnhydrated.AllStatuses[0].Readiness, CastReadinessKind.CooldownUnreadable, "Unhydrated server timers must be CooldownUnreadable, never Ready");
+        CheckEqual(snapUnhydrated.AllStatuses[1].Readiness, CastReadinessKind.CooldownUnreadable, "MetadataReadFailed must be CooldownUnreadable");
+        Check(!snapUnhydrated.Queue[0].IsActionableNow, "CooldownUnreadable item is not actionable");
+        CheckEqual(snapUnhydrated.Queue[0].ReasonText, "Cooldown unreadable", "Queue reason text for CooldownUnreadable");
+        var frameUnreadable = HudPresentation.Compute(snapUnhydrated, settings);
+        CheckEqual(frameUnreadable.PrimaryTimerText, "CD?", "HUD badge for CooldownUnreadable is 'CD?'");
+        Check(engine.SelectNextCastable(null, settings, 10.0).Item is null, "SelectNextCastable never returns CooldownUnreadable item");
+
+        // Hydrate t1=NotOnCharacter, t2=Present(1000.04 <= serverNow+0.05 -> ready), t3=Present(1000.00 -> ready) -> Ready!
+        tracker.UpdateServerTimerObservations(
+            serverTimestamp: 1000.0,
+            timerObservations: new Dictionary<uint, ServerTimerObservation>
+            {
+                [t1] = ServerTimerObservation.NotOnCharacter,
+                [t2] = ServerTimerObservation.Present(1000.04),
+                [t3] = ServerTimerObservation.Present(1000.00)
+            },
+            chargeObservations: null,
+            hydrationSucceeded: true,
+            now: 11.0);
+        Check(tracker.TryGetServerTimerObservation(t1, out var obs1) && obs1.Kind == ServerTimerStateKind.NotOnCharacter, "TryGetServerTimerObservation exposes NotOnCharacter");
+        Check(tracker.TryGetServerTimerObservation(t2, out var obs2) && obs2.Kind == ServerTimerStateKind.Present && Math.Abs(obs2.RawEndsAt - 1000.04) < 1e-9, "TryGetServerTimerObservation exposes Present");
+
+        var snapReady = engine.Evaluate([buffHaste], Array.Empty<ActiveBuffObservation>(), settings, tracker, false, false, 11.0, metaMap);
+        CheckEqual(snapReady.AllStatuses[0].Readiness, CastReadinessKind.Ready, "NotOnCharacter + timers within 0.05s epsilon evaluate to Ready");
+
+        // max(t1, t2, t3): t1=1002.0, t2=1006.5, t3=1001.0 -> OnCooldown with ~6.5s remaining
+        tracker.UpdateServerTimerObservations(
+            serverTimestamp: 1000.0,
+            timerObservations: new Dictionary<uint, ServerTimerObservation>
+            {
+                [t1] = ServerTimerObservation.Present(1002.0),
+                [t2] = ServerTimerObservation.Present(1006.5),
+                [t3] = ServerTimerObservation.Present(1001.0)
+            },
+            chargeObservations: null,
+            hydrationSucceeded: true,
+            now: 12.0);
+        var snapMax = engine.Evaluate([buffHaste], Array.Empty<ActiveBuffObservation>(), settings, tracker, false, false, 12.0, metaMap);
+        CheckEqual(snapMax.AllStatuses[0].Readiness, CastReadinessKind.OnCooldown, "max(t1,t2,t3) marks OnCooldown");
+        Check(Math.Abs(snapMax.AllStatuses[0].CooldownRemainingSeconds - 6.5) < 0.01, $"max(t1,t2,t3) remaining == 6.5s, got {snapMax.AllStatuses[0].CooldownRemainingSeconds}");
+
+        // ReadFailed on ANY timer (or NaN) when remaining==0 -> CooldownUnreadable!
+        tracker.UpdateServerTimerObservations(
+            serverTimestamp: 1000.0,
+            timerObservations: new Dictionary<uint, ServerTimerObservation>
+            {
+                [t1] = ServerTimerObservation.NotOnCharacter,
+                [t2] = ServerTimerObservation.NotOnCharacter,
+                [t3] = ServerTimerObservation.ReadFailed("Corrupt property")
+            },
+            chargeObservations: null,
+            hydrationSucceeded: true,
+            now: 13.0);
+        Check(tracker.TryGetServerTimerObservation(t3, out var obs3) && obs3.Kind == ServerTimerStateKind.ReadFailed && obs3.Error == "Corrupt property",
+            "TryGetServerTimerObservation exposes ReadFailed and Error");
+        var snapReadFail = engine.Evaluate([buffHaste], Array.Empty<ActiveBuffObservation>(), settings, tracker, false, false, 13.0, metaMap);
+        CheckEqual(snapReadFail.AllStatuses[0].Readiness, CastReadinessKind.CooldownUnreadable, "ReadFailed on any timer returns CooldownUnreadable");
+
+        // NaN Present observation converted to ReadFailed -> CooldownUnreadable
+        tracker.UpdateServerTimerObservations(
+            serverTimestamp: 1000.0,
+            timerObservations: new Dictionary<uint, ServerTimerObservation>
+            {
+                [t1] = ServerTimerObservation.Present(double.NaN),
+                [t2] = ServerTimerObservation.NotOnCharacter,
+                [t3] = ServerTimerObservation.NotOnCharacter
+            },
+            chargeObservations: null,
+            hydrationSucceeded: true,
+            now: 14.0);
+        var snapNaN = engine.Evaluate([buffHaste], Array.Empty<ActiveBuffObservation>(), settings, tracker, false, false, 14.0, metaMap);
+        CheckEqual(snapNaN.AllStatuses[0].Readiness, CastReadinessKind.CooldownUnreadable, "NaN timer expiry must be CooldownUnreadable, never Ready");
+
+        // 3. KnownCooldownSeconds (0x10001DCB..D) NEVER blocks readiness even after buff lands when server timer is ready!
+        tracker.UpdateServerTimerObservations(
+            serverTimestamp: 1010.0,
+            timerObservations: new Dictionary<uint, ServerTimerObservation>
+            {
+                [t1] = ServerTimerObservation.NotOnCharacter,
+                [t2] = ServerTimerObservation.NotOnCharacter,
+                [t3] = ServerTimerObservation.NotOnCharacter
+            },
+            chargeObservations: null,
+            hydrationSucceeded: true,
+            now: 20.0);
+        engine.Evaluate([buffHaste], Array.Empty<ActiveBuffObservation>(), settings, tracker, false, false, 20.0, metaMap);
+        engine.RecordCastDispatched("haste", 20.0, settings.PendingCastGraceSeconds, tracker, buffHaste, metaMap["haste"], 0.0, 0.0);
+        // Buff lands then is immediately dispelled (e.g. anti-magic / shrine) while server timers are NotOnCharacter
+        engine.Evaluate([buffHaste], [new ActiveBuffObservation(1, 701, "Haste", 60.0, 60.0, false, false)], settings, tracker, false, false, 20.2, metaMap);
+        var snapDispelled = engine.Evaluate([buffHaste], Array.Empty<ActiveBuffObservation>(), settings, tracker, false, false, 20.4, metaMap);
+        CheckEqual(snapDispelled.AllStatuses[0].Readiness, CastReadinessKind.Ready,
+            "KnownCooldownSeconds (12s) must NEVER create a speculative lockout when server timers are ready");
+
+        // 4. Priority re-evaluation on retry: Essential #1 expiring mid-retry of Optional #2 fires IMMEDIATELY without waiting on Optional #2's retry timer!
+        var prioEngine = new BuffQueueEngine();
+        var prioCooldowns = new BuffCooldownTracker();
+        var prioSettings = new Settings
+        {
+            CastRetryIntervalSeconds = 0.5,
+            MaxRetriesPerBuff = 5,
+            GlobalCooldownFloorSeconds = 0.0,
+            CastAnimationDelaySeconds = 0.0
+        };
+        var prioBuffs = new[]
+        {
+            new BuffDefinition("core-dw", "Death Ward", BuffCategory.Essential, Hotbar: 1, Slot: 1),
+            new BuffDefinition("opt-haste", "Haste", BuffCategory.Optional, Hotbar: 1, Slot: 2)
+        };
+
+        // Initially Death Ward is Active, Haste is Missing -> CastAll attempts Haste at t=100.0 (unconfirmed)
+        var dwActive = new[] { new ActiveBuffObservation(1, 501, "Death Ward", 300.0, 600.0, false, false) };
+        prioEngine.Evaluate(prioBuffs, dwActive, prioSettings, prioCooldowns, false, false, 100.0);
+        prioEngine.StartOrToggleCastSequence(null, 100.0, prioSettings);
+        Check(prioEngine.TryStepCastSequence(prioSettings, 100.0, out var firstOpt, out _) && firstOpt!.Status.Definition.Id == "opt-haste",
+            "CastAll starts with Missing Optional Haste while Essential Death Ward is active");
+        prioEngine.RecordSequenceAttemptDispatched("opt-haste", 100.0, prioCooldowns);
+
+        // At t=100.15 (still inside Haste's 0.5s retry interval!): Death Ward expires!
+        // Next step MUST immediately cast Essential Death Ward without waiting on Haste's retry timer!
+        prioEngine.Evaluate(prioBuffs, Array.Empty<ActiveBuffObservation>(), prioSettings, prioCooldowns, false, false, 100.15);
+        Check(prioEngine.TryStepCastSequence(prioSettings, 100.15, out var urgentCore, out _) && urgentCore!.Status.Definition.Id == "core-dw",
+            "Essential Death Ward expiring mid-retry of Optional Haste must fire IMMEDIATELY without waiting on Haste's retry delay");
+        prioEngine.RecordSequenceAttemptDispatched("core-dw", 100.15, prioCooldowns);
+
+        // Death Ward lands at t=100.25 -> at t=100.35 Haste is still within its own 0.5s retry interval (100.0 -> 100.5), so waits; at t=100.55 retries Haste!
+        prioEngine.Evaluate(prioBuffs, dwActive, prioSettings, prioCooldowns, false, false, 100.35);
+        Check(!prioEngine.TryStepCastSequence(prioSettings, 100.35, out _, out _),
+            "Optional Haste still respects its own 0.5s retry interval after urgent Death Ward completes");
+        prioEngine.Evaluate(prioBuffs, dwActive, prioSettings, prioCooldowns, false, false, 100.55);
+        Check(prioEngine.TryStepCastSequence(prioSettings, 100.55, out var retryOpt, out _) && retryOpt!.Status.Definition.Id == "opt-haste",
+            "Optional Haste retries once its own 0.5s retry interval elapses");
+    }
+
+    private static void RunV121ActiveBuffAndDynamicTextFitterTests()
+    {
+        // 1. Recipe / Alchemist differently-named buff matching via GrantedEffectDids & word-boundary Layer B
+        var glcDef = new BuffDefinition("glc", "Greater Liquid Courage", BuffCategory.Essential, Hotbar: 1, Slot: 1);
+        var glcMeta = new ResolvedBuffActionMeta(
+            0x70032B5Cu,
+            GrantedEffectDids: [1879049697, 1879052055, 1879072774]);
+        var ghObs = new ActiveBuffObservation(
+            EffectId: 9001,
+            EffectDid: 1879049697,
+            Name: "Greater Heroism",
+            RemainingSeconds: 360.0,
+            DurationSeconds: 360.0,
+            IsPermanent: false,
+            IsPaused: false);
+
+        Check(BuffEffectMatcher.TryMatchActiveEffect(glcDef, [ghObs], out var matchedGlc, glcMeta) && matchedGlc?.EffectDid == 1879049697,
+            "GrantedEffectDids on ResolvedBuffActionMeta matches 'Greater Liquid Courage' -> active 'Greater Heroism'");
+        Check(BuffEffectMatcher.IsCandidateLearnedEffect(glcDef, ghObs, glcMeta),
+            "IsCandidateLearnedEffect accepts GrantedEffectDids match");
+
+        var queueEngine = new BuffQueueEngine();
+        var cooldowns = new BuffCooldownTracker();
+        var settings = new Settings();
+        var snap = queueEngine.Evaluate(
+            [glcDef],
+            [ghObs],
+            settings,
+            cooldowns,
+            inTown: false,
+            isDead: false,
+            monotonicNow: 10.0,
+            actionMetadata: new Dictionary<string, ResolvedBuffActionMeta> { ["glc"] = glcMeta });
+        CheckEqual(snap.AllStatuses[0].State, BuffStateKind.Active, "BuffQueueEngine marks Greater Liquid Courage Active via GrantedEffectDids");
+        CheckEqual(snap.Queue.Length, 0, "Active recipe buff must not queue for recast");
+
+        // Strong word-boundary Layer B fallback for differently-named potions/draughts without .dat metadata
+        var dispDraught = new BuffDefinition("disp-draught", "Displacement Draught", BuffCategory.Essential, Hotbar: 1, Slot: 2);
+        var dispObs = new ActiveBuffObservation(9002, 77001, "Displacement", 90.0, 90.0, false, false);
+        Check(BuffEffectMatcher.TryMatchActiveEffect(dispDraught, [dispObs], out var matchedDisp) && matchedDisp?.EffectDid == 77001,
+            "Layer B word-boundary matches 'Displacement Draught' -> 'Displacement'");
+
+        var goldskinPotion = new BuffDefinition("goldskin-pot", "Goldskin Potion", BuffCategory.Essential, Hotbar: 1, Slot: 3);
+        var goldskinObs = new ActiveBuffObservation(9003, 77002, "Goldskin", 120.0, 120.0, false, false);
+        Check(BuffEffectMatcher.TryMatchActiveEffect(goldskinPotion, [goldskinObs], out var matchedGold) && matchedGold?.EffectDid == 77002,
+            "Layer B word-boundary matches 'Goldskin Potion' -> 'Goldskin'");
+
+        // Exact Layer B match beats word-boundary match when both exist
+        var heroismDef = new BuffDefinition("heroism", "Heroism", BuffCategory.Essential, Hotbar: 1, Slot: 4);
+        var plainHeroismObs = new ActiveBuffObservation(9004, 77003, "Heroism", 60.0, 60.0, false, false);
+        Check(BuffEffectMatcher.TryMatchActiveEffect(heroismDef, [ghObs, plainHeroismObs], out var exactHero) && exactHero?.EffectDid == 77003,
+            "Exact Layer B match ('Heroism') beats word-boundary match ('Greater Heroism')");
+
+        // 2. Anti-jitter DynamicTextFitter tests
+        CheckEqual(DynamicTextFitter.CanonicalizeDigits("59.4s"), "88.8s", "CanonicalizeDigits replaces digits with '8'");
+        CheckEqual(DynamicTextFitter.CanonicalizeDigits("11.1s"), "88.8s", "CanonicalizeDigits normalizes '11.1s' identically to '59.4s'");
+
+        // Simulate proportional font where '1' is much narrower than '8' (to verify canonical digit stability)
+        static float ProportionalWidth(string s, float scale)
+        {
+            float w = 0f;
+            foreach (char c in s)
+            {
+                w += c switch
+                {
+                    '1' => 5.0f,
+                    '8' => 10.0f,
+                    '.' or ':' => 4.0f,
+                    _ => 9.0f
+                };
+            }
+            return w * scale;
+        }
+
+        var fitter = new DynamicTextFitter();
+        float? firstScale = null;
+        float? firstWidth = null;
+        foreach (string tick in new[] { "59.9s", "41.7s", "23.4s", "11.1s", "10.0s" })
+        {
+            float sc = fitter.ComputeScale("timer", tick, availableWidthPx: 36f, ProportionalWidth, minScale: 0.62f);
+            float canonW = ProportionalWidth(DynamicTextFitter.CanonicalizeDigits(tick), sc);
+            Check(canonW <= 36.01f, $"Fitted canonical width {canonW} must be <= 36px for '{tick}'");
+            firstScale ??= sc;
+            firstWidth ??= canonW;
+            Check(Math.Abs(sc - firstScale.Value) < 1e-6f, $"Zero scale jitter across 2-digit countdowns ('{tick}': {sc} vs {firstScale.Value})");
+            Check(Math.Abs(canonW - firstWidth.Value) < 1e-6f, $"Zero width jitter across 2-digit countdowns ('{tick}')");
+        }
+
+        // Immediate shrink when text grows longer, then holds inside 5% hysteresis deadband without oscillating
+        var hystFitter = new DynamicTextFitter();
+        float sLong = hystFitter.ComputeScale("title", "Greater Evolution - Fox", availableWidthPx: 160f, ProportionalWidth, minScale: 0.62f);
+        float wLong = ProportionalWidth("Greater Evolution - Fox", sLong);
+        Check(wLong <= 160.01f, $"Long title fitted width {wLong} must be <= 160px");
+        Check(sLong < 1.0f, $"Long title must scale down below 1.0 (got {sLong})");
+
+        // Slightly narrower box shrinks immediately
+        float sTighter = hystFitter.ComputeScale("title", "Greater Evolution - Fox", availableWidthPx: 145f, ProportionalWidth, minScale: 0.62f);
+        Check(sTighter < sLong, $"Tighter box must shrink immediately ({sTighter} < {sLong})");
+        Check(ProportionalWidth("Greater Evolution - Fox", sTighter) <= 145.01f, "Tighter fitted width must be <= 145px");
+
+        // Slight expansion (< 5% scale increase) must hold previous scale inside hysteresis deadband
+        float sDeadband = hystFitter.ComputeScale("title", "Greater Evolution - Fox", availableWidthPx: 150f, ProportionalWidth, minScale: 0.62f);
+        Check(Math.Abs(sDeadband - sTighter) < 1e-6f, $"Small upward change (<5% hysteresis) must hold scale ({sDeadband} == {sTighter})");
+
+        // Large expansion (>= 5% scale increase) allows upward step
+        float sExpanded = hystFitter.ComputeScale("title", "Greater Evolution - Fox", availableWidthPx: 260f, ProportionalWidth, minScale: 0.62f);
+        Check(Math.Abs(sExpanded - 1.0f) < 1e-6f, $"Large upward change (>=5% hysteresis) steps up to 1.0 (got {sExpanded})");
+
+        // 3. RatchetWidthSmoother tests
+        var smoother = new RatchetWidthSmoother();
+        float w0 = smoother.Update(styleKey: 0, targetWidthPx: 260f, minWidthPx: 176f, maxWidthPx: 640f, nowSeconds: 10.0);
+        CheckEqual(w0, 260f, "Initial width adopts target immediately");
+        float wGrow = smoother.Update(styleKey: 0, targetWidthPx: 320f, minWidthPx: 176f, maxWidthPx: 640f, nowSeconds: 10.2);
+        CheckEqual(wGrow, 320f, "Ratchet expands immediately");
+        float wSmallDrop = smoother.Update(styleKey: 0, targetWidthPx: 312f, minWidthPx: 176f, maxWidthPx: 640f, nowSeconds: 12.0);
+        CheckEqual(wSmallDrop, 320f, "Drop < 12px threshold does not shrink");
+        float wEarlyShrink = smoother.Update(styleKey: 0, targetWidthPx: 250f, minWidthPx: 176f, maxWidthPx: 640f, nowSeconds: 12.5);
+        CheckEqual(wEarlyShrink, 320f, "Large drop holds width before 1.2s delay");
+        float wMidShrink = smoother.Update(styleKey: 0, targetWidthPx: 250f, minWidthPx: 176f, maxWidthPx: 640f, nowSeconds: 13.5);
+        CheckEqual(wMidShrink, 320f, "Large drop still holds at 1.0s < 1.2s");
+        float wDoneShrink = smoother.Update(styleKey: 0, targetWidthPx: 250f, minWidthPx: 176f, maxWidthPx: 640f, nowSeconds: 13.8);
+        CheckEqual(wDoneShrink, 250f, "Large drop shrinks after >= 1.2s");
+        float wStyleReset = smoother.Update(styleKey: 2, targetWidthPx: 290f, minWidthPx: 240f, maxWidthPx: 560f, nowSeconds: 13.9);
+        CheckEqual(wStyleReset, 290f, "Style change resets ratchet immediately");
+
+        // 4. Toggle / Stance / Mantle entity-property protection (IsToggleActiveOnEntity)
+        var mantleDef = new BuffDefinition("angelic-form", "Angelic Form", BuffCategory.Essential, Hotbar: 1, Slot: 5);
+        var mantleOnMeta = new Dictionary<string, ResolvedBuffActionMeta>
+        {
+            ["angelic-form"] = new(0x7003732Du, IsToggleActiveOnEntity: true)
+        };
+        var mantleOffMeta = new Dictionary<string, ResolvedBuffActionMeta>
+        {
+            ["angelic-form"] = new(0x7003732Du, IsToggleActiveOnEntity: false)
+        };
+        var toggleEngine = new BuffQueueEngine();
+        var toggleSnapOn = toggleEngine.Evaluate(
+            [mantleDef],
+            Array.Empty<ActiveBuffObservation>(),
+            settings,
+            cooldowns,
+            inTown: false,
+            isDead: false,
+            monotonicNow: 50.0,
+            actionMetadata: mantleOnMeta);
+        CheckEqual(toggleSnapOn.AllStatuses[0].State, BuffStateKind.Active, "Active entity toggle marks Mantle Active even with 0 active effects");
+        Check(toggleSnapOn.AllStatuses[0].IsPermanent, "Active entity toggle is treated as Permanent");
+        CheckEqual(toggleSnapOn.Queue.Length, 0, "Active entity toggle must NOT queue (never toggles off!)");
+
+        var toggleSnapOff = toggleEngine.Evaluate(
+            [mantleDef],
+            Array.Empty<ActiveBuffObservation>(),
+            settings,
+            cooldowns,
+            inTown: false,
+            isDead: false,
+            monotonicNow: 51.0,
+            actionMetadata: mantleOffMeta);
+        CheckEqual(toggleSnapOff.AllStatuses[0].State, BuffStateKind.Missing, "Inactive entity toggle transitions to Missing");
+        CheckEqual(toggleSnapOff.Queue.Length, 1, "Inactive entity toggle queues for activation");
     }
 }

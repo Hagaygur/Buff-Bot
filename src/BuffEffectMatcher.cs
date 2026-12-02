@@ -119,7 +119,14 @@ public static class BuffEffectMatcher
     public static bool TryMatchActiveEffect(
         BuffDefinition def,
         IReadOnlyList<ActiveBuffObservation>? activeEffects,
-        out ActiveBuffObservation? matched)
+        out ActiveBuffObservation? matched) =>
+        TryMatchActiveEffect(def, activeEffects, out matched, actionMeta: null);
+
+    public static bool TryMatchActiveEffect(
+        BuffDefinition def,
+        IReadOnlyList<ActiveBuffObservation>? activeEffects,
+        out ActiveBuffObservation? matched,
+        ResolvedBuffActionMeta? actionMeta)
     {
         ArgumentNullException.ThrowIfNull(def);
         matched = null;
@@ -127,7 +134,8 @@ public static class BuffEffectMatcher
         if (activeEffects is null || activeEffects.Count == 0)
             return false;
 
-        // Layer A: Exact EffectDid match or SpellDid / SourceDid match against ActionDid.
+        // Layer A: Exact EffectDid match (def.EffectDids or actionMeta.GrantedEffectDids) or
+        // SpellDid / SourceDid match against def.ActionDid or actionMeta.ResolvedActionDid.
         ActiveBuffObservation? bestLayerA = null;
         for (int i = 0; i < activeEffects.Count; i++)
         {
@@ -135,7 +143,7 @@ public static class BuffEffectMatcher
             if (eff is null || eff.IsHarmful)
                 continue;
 
-            if (MatchesLayerA(def, eff))
+            if (MatchesLayerA(def, eff, actionMeta))
                 bestLayerA = PickBetterMatch(bestLayerA, eff);
         }
 
@@ -145,12 +153,13 @@ public static class BuffEffectMatcher
             return true;
         }
 
-        // Layer B: Normalized buff-family name match (ignoring harmful effects).
+        // Layer B: Normalized buff-family name match (exact preferred, then strong word-boundary match).
         string targetNorm = NormalizeBuffName(def.DisplayName);
         if (targetNorm.Length == 0)
             return false;
 
-        ActiveBuffObservation? bestLayerB = null;
+        ActiveBuffObservation? bestLayerBExact = null;
+        ActiveBuffObservation? bestLayerBBoundary = null;
         for (int i = 0; i < activeEffects.Count; i++)
         {
             var eff = activeEffects[i];
@@ -158,20 +167,39 @@ public static class BuffEffectMatcher
                 continue;
 
             string effNorm = NormalizeBuffName(eff.Name);
-            if (effNorm.Length > 0 && string.Equals(targetNorm, effNorm, StringComparison.Ordinal))
-                bestLayerB = PickBetterMatch(bestLayerB, eff);
+            if (effNorm.Length == 0)
+                continue;
+
+            if (string.Equals(targetNorm, effNorm, StringComparison.Ordinal))
+                bestLayerBExact = PickBetterMatch(bestLayerBExact, eff);
+            else if (IsStrongWordBoundaryMatch(targetNorm, effNorm))
+                bestLayerBBoundary = PickBetterMatch(bestLayerBBoundary, eff);
         }
 
-        if (bestLayerB is not null)
+        if (bestLayerBExact is not null)
         {
-            matched = bestLayerB;
+            matched = bestLayerBExact;
+            return true;
+        }
+
+        if (bestLayerBBoundary is not null)
+        {
+            matched = bestLayerBBoundary;
             return true;
         }
 
         return false;
     }
 
-    public static bool IsCandidateLearnedEffect(BuffDefinition def, ActiveBuffObservation effect)
+    public static bool IsCandidateLearnedEffect(
+        BuffDefinition def,
+        ActiveBuffObservation effect) =>
+        IsCandidateLearnedEffect(def, effect, actionMeta: null);
+
+    public static bool IsCandidateLearnedEffect(
+        BuffDefinition def,
+        ActiveBuffObservation effect,
+        ResolvedBuffActionMeta? actionMeta)
     {
         ArgumentNullException.ThrowIfNull(def);
         ArgumentNullException.ThrowIfNull(effect);
@@ -188,8 +216,23 @@ public static class BuffEffectMatcher
             }
         }
 
+        if (actionMeta?.GrantedEffectDids is { Length: > 0 } granted)
+        {
+            for (int i = 0; i < granted.Length; i++)
+            {
+                if (granted[i] == effect.EffectDid)
+                    return true;
+            }
+        }
+
         if (def.ActionDid > 0 && (effect.SpellDid == def.ActionDid || effect.SourceDid == def.ActionDid))
             return true;
+
+        if (actionMeta is { ResolvedActionDid: > 0 }
+            && (effect.SpellDid == actionMeta.ResolvedActionDid || effect.SourceDid == actionMeta.ResolvedActionDid))
+        {
+            return true;
+        }
 
         string defNorm = NormalizeBuffName(def.DisplayName);
         string effNorm = NormalizeBuffName(effect.Name);
@@ -208,7 +251,17 @@ public static class BuffEffectMatcher
         IReadOnlyList<ActiveBuffObservation>? currentEffects,
         double castDispatchedAt,
         double now,
-        double learningWindowSeconds = 3.0)
+        double learningWindowSeconds = 3.0) =>
+        SelectLearnedEffectDid(def, previousEffects, currentEffects, castDispatchedAt, now, learningWindowSeconds, actionMeta: null);
+
+    public static int? SelectLearnedEffectDid(
+        BuffDefinition def,
+        IReadOnlyList<ActiveBuffObservation>? previousEffects,
+        IReadOnlyList<ActiveBuffObservation>? currentEffects,
+        double castDispatchedAt,
+        double now,
+        double learningWindowSeconds,
+        ResolvedBuffActionMeta? actionMeta)
     {
         ArgumentNullException.ThrowIfNull(def);
 
@@ -243,7 +296,7 @@ public static class BuffEffectMatcher
         for (int i = 0; i < currentEffects.Count; i++)
         {
             var curr = currentEffects[i];
-            if (curr is null || !IsCandidateLearnedEffect(def, curr))
+            if (curr is null || !IsCandidateLearnedEffect(def, curr, actionMeta))
                 continue;
 
             bool isNewOrRefreshed = !previousByDid.TryGetValue(curr.EffectDid, out double oldRem)
@@ -256,19 +309,37 @@ public static class BuffEffectMatcher
         return best?.EffectDid;
     }
 
-    private static bool MatchesLayerA(BuffDefinition def, ActiveBuffObservation effect)
+    private static bool MatchesLayerA(BuffDefinition def, ActiveBuffObservation effect, ResolvedBuffActionMeta? actionMeta)
     {
-        if (effect.EffectDid > 0 && def.EffectDids is { Length: > 0 } dids)
+        if (effect.EffectDid > 0)
         {
-            for (int i = 0; i < dids.Length; i++)
+            if (def.EffectDids is { Length: > 0 } dids)
             {
-                if (dids[i] == effect.EffectDid)
-                    return true;
+                for (int i = 0; i < dids.Length; i++)
+                {
+                    if (dids[i] == effect.EffectDid)
+                        return true;
+                }
+            }
+
+            if (actionMeta?.GrantedEffectDids is { Length: > 0 } granted)
+            {
+                for (int i = 0; i < granted.Length; i++)
+                {
+                    if (granted[i] == effect.EffectDid)
+                        return true;
+                }
             }
         }
 
         if (def.ActionDid > 0 && (effect.SpellDid == def.ActionDid || effect.SourceDid == def.ActionDid))
             return true;
+
+        if (actionMeta is { ResolvedActionDid: > 0 }
+            && (effect.SpellDid == actionMeta.ResolvedActionDid || effect.SourceDid == actionMeta.ResolvedActionDid))
+        {
+            return true;
+        }
 
         return false;
     }

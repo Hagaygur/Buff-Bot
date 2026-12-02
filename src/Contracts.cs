@@ -676,7 +676,22 @@ public sealed record ResolvedBuffActionMeta(
     int SpellPointCost = 0,
     double KnownCooldownSeconds = 0.0,
     bool? SupportsExtend = null,
-    bool MetadataReadFailed = false);
+    bool MetadataReadFailed = false,
+    int[]? GrantedEffectDids = null,
+    bool IsToggleActiveOnEntity = false)
+{
+    public ResolvedBuffActionMeta(
+        uint resolvedActionDid,
+        uint[]? cooldownTimerPropIds,
+        uint? chargePropId,
+        int spellPointCost,
+        double knownCooldownSeconds,
+        bool? supportsExtend,
+        bool metadataReadFailed)
+        : this(resolvedActionDid, cooldownTimerPropIds, chargePropId, spellPointCost, knownCooldownSeconds, supportsExtend, metadataReadFailed, null, false)
+    {
+    }
+}
 
 public sealed record BuffRuntimeStatus(
     BuffDefinition Definition,
