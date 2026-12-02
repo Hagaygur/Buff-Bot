@@ -31,6 +31,7 @@ internal static class Program
             RunClosestToRefreshAndRadialHudTests();
             RunCooldownSpecAndMigrationTests();
             RunV121ActiveBuffAndDynamicTextFitterTests();
+            RunV130CastWindupAndLearningTests();
 
             string? contractPath = null;
             for (int i = 0; i < args.Length - 1; i++)
@@ -2005,5 +2006,415 @@ internal static class Program
             actionMetadata: mantleOffMeta);
         CheckEqual(toggleSnapOff.AllStatuses[0].State, BuffStateKind.Missing, "Inactive entity toggle transitions to Missing");
         CheckEqual(toggleSnapOff.Queue.Length, 1, "Inactive entity toggle queues for activation");
+    }
+
+    private static void RunV130CastWindupAndLearningTests()
+    {
+        // 1. BuffDefinition LearnedTimerPropIds & LearnedCastWindupSeconds normalization, immutability, and JSON compatibility
+        var rawLearned = new BuffDefinition(
+            Id: "alch-courage",
+            DisplayName: "Greater Liquid Courage",
+            Category: BuffCategory.Essential,
+            Hotbar: 1,
+            Slot: 1,
+            LearnedTimerPropIds: [0u, 0x1000BEB8u, 0x1000BEB8u, 0x10001DCEu, 0x10001DCFu, 0x10002001u, 0x10002002u, 0x10002003u, 0x10002004u, 0x10002005u, 0x10002006u],
+            LearnedCastWindupSeconds: 9.5).Normalize();
+        CheckEqual(rawLearned.LearnedTimerPropIds!.Length, BuffDefinition.MaxLearnedTimerPropIds, "LearnedTimerPropIds capped at 8 distinct non-zero entries");
+        Check(!rawLearned.LearnedTimerPropIds.Contains(0u), "LearnedTimerPropIds strips 0");
+        CheckEqual(rawLearned.LearnedCastWindupSeconds, 6.0, "LearnedCastWindupSeconds clamped at 6.0s");
+
+        var baseDef = new BuffDefinition("glc", "Greater Liquid Courage", BuffCategory.Essential, Hotbar: 1, Slot: 1).Normalize();
+        var withTimers = baseDef.WithLearnedTimerPropIds([0u, 0x1000BEB8u, 0x10001DCEu]);
+        CheckEqual(withTimers.LearnedTimerPropIds!.Length, 2, "WithLearnedTimerPropIds adds 2 non-zero timer IDs");
+        var withDupTimers = withTimers.WithLearnedTimerPropIds([0x1000BEB8u]);
+        Check(withDupTimers.LearnedTimerPropIds!.SequenceEqual(withTimers.LearnedTimerPropIds),
+            "WithLearnedTimerPropIds preserves identical timer list when no new IDs added");
+        var withWindup = withTimers.WithLearnedCastWindup(1.134);
+        CheckEqual(withWindup.LearnedCastWindupSeconds, 1.13, "WithLearnedCastWindup rounds to 2 decimals");
+
+        // Legacy JSON without LearnedTimerPropIds / LearnedCastWindupSeconds deserializes cleanly with defaults
+        string legacyJson = """{"Id":"dw","DisplayName":"Death Ward","Category":"Essential","Hotbar":1,"Slot":1}""";
+        var parsedLegacy = JsonSerializer.Deserialize<BuffDefinition>(legacyJson, new JsonSerializerOptions
+        {
+            PropertyNameCaseInsensitive = true,
+            Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() }
+        })!.Normalize();
+        CheckEqual(parsedLegacy.LearnedTimerPropIds!.Length, 0, "Legacy BuffDefinition JSON defaults LearnedTimerPropIds to empty");
+        CheckEqual(parsedLegacy.LearnedCastWindupSeconds, 0.0, "Legacy BuffDefinition JSON defaults LearnedCastWindupSeconds to 0.0");
+
+        // 2. ResolveEffectiveCastWindup precedence & clamping (0.25s..4.0s)
+        var zeroDelaySettings = new Settings { GlobalCooldownFloorSeconds = 0.0, CastAnimationDelaySeconds = 0.0 };
+        CheckEqual(BuffQueueEngine.ResolveEffectiveCastWindup(baseDef, zeroDelaySettings), 1.25, "Default cast windup falls back to 1.25s");
+        CheckEqual(BuffQueueEngine.ResolveEffectiveCastWindup(baseDef.WithLearnedCastWindup(1.1), zeroDelaySettings), 1.1, "LearnedCastWindupSeconds used when override & global are 0");
+        CheckEqual(BuffQueueEngine.ResolveEffectiveCastWindup(baseDef.WithLearnedCastWindup(0.10), zeroDelaySettings), 0.25, "Cast windup clamped to min 0.25s");
+        CheckEqual(BuffQueueEngine.ResolveEffectiveCastWindup(baseDef.WithLearnedCastWindup(5.5), zeroDelaySettings), 4.0, "Cast windup clamped to max 4.0s");
+        var globalDelaySettings = new Settings { CastAnimationDelaySeconds = 1.6 };
+        CheckEqual(BuffQueueEngine.ResolveEffectiveCastWindup(baseDef.WithLearnedCastWindup(1.1), globalDelaySettings), 1.6, "Global CastAnimationDelaySeconds beats LearnedCastWindupSeconds");
+        var perBuffOverride = baseDef with { CastAnimationOverrideSeconds = 2.1, LearnedCastWindupSeconds = 1.1 };
+        CheckEqual(BuffQueueEngine.ResolveEffectiveCastWindup(perBuffOverride, globalDelaySettings), 2.1, "Per-buff CastAnimationOverrideSeconds beats global & learned");
+
+        // 3. Delayed-timer Alchemist bottle throw windup bridge: holds until effect lands OR personal timer activates OR windup expires
+        var bottleBuffs = new[]
+        {
+            new BuffDefinition("bottle1", "Greater Liquid Courage", BuffCategory.Essential, Hotbar: 1, Slot: 1, LearnedTimerPropIds: [0x1000BEB8u]),
+            new BuffDefinition("bottle2", "Augment Armor", BuffCategory.Essential, Hotbar: 1, Slot: 2)
+        };
+        var bottleMeta = new Dictionary<string, ResolvedBuffActionMeta>
+        {
+            ["bottle1"] = new(0x70032B5Cu, [0x1000BEB8u]),
+            ["bottle2"] = new(0x70032B5Du, [0x1000BEB9u])
+        };
+        var bottleEngine = new BuffQueueEngine();
+        var bottleTracker = new BuffCooldownTracker { RequireHydratedTimers = true };
+        bottleTracker.UpdateServerTimerObservations(
+            1000.0,
+            new Dictionary<uint, ServerTimerObservation>
+            {
+                [0x1000BEB8u] = ServerTimerObservation.NotOnCharacter,
+                [0x1000BEB9u] = ServerTimerObservation.NotOnCharacter
+            },
+            null,
+            hydrationSucceeded: true,
+            now: 10.0);
+        bottleTracker.UpdateGlobalCastState(0.0, 0.0, 1000.0, 0, 0, false, 10.0, hydrationSucceeded: true);
+        bottleEngine.Evaluate(bottleBuffs, Array.Empty<ActiveBuffObservation>(), zeroDelaySettings, bottleTracker, false, false, 10.0, bottleMeta);
+        bottleEngine.StartOrToggleCastSequence(null, 10.0, zeroDelaySettings);
+
+        Check(bottleEngine.TryStepCastSequence(zeroDelaySettings, 10.0, out var b1Step, out _) && b1Step!.Status.Definition.Id == "bottle1",
+            "CastSequence selects Alchemist bottle #1");
+        bottleEngine.RecordSequenceAttemptDispatched("bottle1", 10.0, bottleTracker);
+        // OnRunScript confirms at t=10.02 while SpellCastStage=0 and bottle has not landed yet
+        Check(bottleEngine.ConfirmSequenceAttemptClicked("bottle1", 10.02, zeroDelaySettings, bottleTracker, bottleBuffs[0], bottleMeta["bottle1"], alreadyLanded: false),
+            "ConfirmSequenceAttemptClicked activates post-confirm cast-windup bridge");
+
+        // At t=10.15, hydrated tick arrives with SpellCastStage=0, GCD=0, 0x1000BEB8=NotOnCharacter (bottle still mid-air!)
+        bottleTracker.UpdateServerTimerObservations(
+            1000.15,
+            new Dictionary<uint, ServerTimerObservation>
+            {
+                [0x1000BEB8u] = ServerTimerObservation.NotOnCharacter,
+                [0x1000BEB9u] = ServerTimerObservation.NotOnCharacter
+            },
+            null,
+            hydrationSucceeded: true,
+            now: 10.15);
+        bottleTracker.UpdateGlobalCastState(0.0, 0.0, 1000.15, 0, 0, false, 10.15, hydrationSucceeded: true);
+        bottleEngine.Evaluate(bottleBuffs, Array.Empty<ActiveBuffObservation>(), zeroDelaySettings, bottleTracker, false, false, 10.15, bottleMeta);
+        var midAirGate = bottleTracker.EvaluateGlobalCastGate(10.15);
+        Check(!midAirGate.CanCastNow && midAirGate.Reason == "Casting...",
+            $"Bottle in mid-air holds global cast gate ('Casting...'), got CanCast={midAirGate.CanCastNow} Reason='{midAirGate.Reason}'");
+        Check(!bottleEngine.TryStepCastSequence(zeroDelaySettings, 10.15, out _, out _),
+            "CastSequence must NOT fire Buff #2 while bottle #1 is mid-throw at +0.15s");
+
+        // At t=11.05, bottle lands (0x1000BEB8 becomes active for 6.0s!) -> bridge releases seamlessly so Buff #2 fires immediately!
+        bottleTracker.UpdateServerTimerObservations(
+            1001.05,
+            new Dictionary<uint, ServerTimerObservation>
+            {
+                [0x1000BEB8u] = ServerTimerObservation.Present(1007.05),
+                [0x1000BEB9u] = ServerTimerObservation.NotOnCharacter
+            },
+            null,
+            hydrationSucceeded: true,
+            now: 11.05);
+        bottleTracker.UpdateGlobalCastState(0.0, 0.0, 1001.05, 0, 0, false, 11.05, hydrationSucceeded: true);
+        bottleEngine.Evaluate(bottleBuffs, Array.Empty<ActiveBuffObservation>(), zeroDelaySettings, bottleTracker, false, false, 11.05, bottleMeta);
+        Check(bottleTracker.EvaluateGlobalCastGate(11.05).CanCastNow,
+            "Post-confirm hydrated personal timer (0x1000BEB8) releases cast-windup bridge seamlessly");
+        Check(bottleEngine.TryStepCastSequence(zeroDelaySettings, 11.05, out var b2Step, out _) && b2Step!.Status.Definition.Id == "bottle2",
+            "CastSequence advances cleanly to Buff #2 as soon as bottle #1 personal cooldown appears at t=1.05s");
+
+        // 4. Instant skill: sets 0x10001DCE (0.5s GCD) at +0.10s -> bridge releases at +0.10s and tracks exact server GCD (zero extra floor!)
+        var instantTracker = new BuffCooldownTracker();
+        instantTracker.UpdateGlobalCastState(0.0, 0.0, 2000.0, 0, 0, false, 20.0, hydrationSucceeded: true);
+        instantTracker.RecordCastWindupBridge("instant1", confirmMono: 20.0, windupSeconds: 1.25);
+        Check(!instantTracker.EvaluateGlobalCastGate(20.05).CanCastNow && instantTracker.EvaluateGlobalCastGate(20.05).Reason == "Casting...",
+            "Instant skill starts with cast-windup bridge active");
+        instantTracker.UpdateGlobalCastState(serverSpellGcdExpiry: 2000.60, serverActionGcdExpiry: 0.0, serverNow: 2000.10, 0, 0, false, 20.10, hydrationSucceeded: true);
+        Check(!instantTracker.HasActiveCastWindupBridge(20.10), "Post-confirm hydrated server GCD releases cast-windup bridge immediately");
+        var gcdGate = instantTracker.EvaluateGlobalCastGate(20.10);
+        Check(!gcdGate.CanCastNow && gcdGate.Reason.StartsWith("GCD", StringComparison.Ordinal),
+            $"After bridge hands off to server GCD, gate tracks exact GCD reason ('{gcdGate.Reason}')");
+        Check(instantTracker.EvaluateGlobalCastGate(20.65).CanCastNow,
+            "Gate opens right at +0.65s (server GCD clear) with zero 1.25s fixed floor");
+
+        // 5. Strictly post-attempt hydration guard: pre-attempt stale cooldown or failed hydration MUST NOT confirm CastSequence
+        var guardEngine = new BuffQueueEngine();
+        var guardTracker = new BuffCooldownTracker { RequireHydratedTimers = true };
+        var guardBuffs = new[] { new BuffDefinition("g1", "Death Ward", BuffCategory.Essential, Hotbar: 1, Slot: 1) };
+        var guardMeta = new Dictionary<string, ResolvedBuffActionMeta> { ["g1"] = new(0x70001001u, [0x10003001u]) };
+        guardTracker.UpdateServerTimerObservations(
+            3000.0,
+            new Dictionary<uint, ServerTimerObservation> { [0x10003001u] = ServerTimerObservation.NotOnCharacter },
+            null,
+            hydrationSucceeded: true,
+            now: 30.0);
+        guardTracker.UpdateGlobalCastState(0.0, 0.0, 3000.0, 0, 0, false, 30.0, hydrationSucceeded: true);
+        guardEngine.Evaluate(guardBuffs, Array.Empty<ActiveBuffObservation>(), zeroDelaySettings, guardTracker, false, false, 30.0, guardMeta);
+        guardEngine.StartOrToggleCastSequence(null, 30.0, zeroDelaySettings);
+        guardEngine.RecordSequenceAttemptDispatched("g1", 30.5, guardTracker);
+        // Failed hydration tick at t=30.6 MUST NOT confirm attempt!
+        guardTracker.UpdateServerTimerObservations(
+            3000.6,
+            new Dictionary<uint, ServerTimerObservation> { [0x10003001u] = ServerTimerObservation.Present(3010.0) },
+            null,
+            hydrationSucceeded: false,
+            now: 30.6);
+        guardTracker.UpdateGlobalCastState(3001.6, 0.0, 3000.6, 0, 0, false, 30.6, hydrationSucceeded: false);
+        guardEngine.Evaluate(guardBuffs, Array.Empty<ActiveBuffObservation>(), zeroDelaySettings, guardTracker, false, false, 30.6, guardMeta);
+        CheckEqual(guardEngine.ActiveSequenceBuffId, "g1", "Failed hydration tick must NOT confirm active sequence attempt");
+        // Strictly post-attempt successful hydration at t=30.7 DOES confirm!
+        guardTracker.UpdateServerTimerObservations(
+            3000.7,
+            new Dictionary<uint, ServerTimerObservation> { [0x10003001u] = ServerTimerObservation.Present(3010.0) },
+            null,
+            hydrationSucceeded: true,
+            now: 30.7);
+        guardTracker.UpdateGlobalCastState(3001.7, 0.0, 3000.7, 0, 0, false, 30.7, hydrationSucceeded: true);
+        guardEngine.Evaluate(guardBuffs, Array.Empty<ActiveBuffObservation>(), zeroDelaySettings, guardTracker, false, false, 30.7, guardMeta);
+        Check(guardEngine.ActiveSequenceBuffId is null, "Post-attempt hydrated server timer/GCD confirms active sequence attempt");
+
+        // 6. Hotbar item charges (0 -> NoCharges, positive -> Ready) & LearnedTimerPropIds checked directly in ComputeCooldownState
+        var itemTracker = new BuffCooldownTracker { RequireHydratedTimers = true };
+        var itemDef = new BuffDefinition("scroll-hf", "Scroll of Heroes' Feast", BuffCategory.Essential, Hotbar: 5, Slot: 4, LearnedTimerPropIds: [0x1000C001u]).Normalize();
+        itemTracker.UpdateServerTimerObservations(
+            4000.0,
+            new Dictionary<uint, ServerTimerObservation> { [0x1000C001u] = ServerTimerObservation.Present(4008.0) },
+            null,
+            hydrationSucceeded: true,
+            now: 40.0);
+        var rdCd = itemTracker.EvaluateReadiness(itemDef, meta: null, currentSelfSp: 500, now: 40.0, out double itemCdRem, out _, out _, out _);
+        CheckEqual(rdCd, CastReadinessKind.OnCooldown, "LearnedTimerPropIds enforces OnCooldown even when static meta is null");
+        Check(itemCdRem > 7.5, $"LearnedTimerPropIds remaining ~8.0s, got {itemCdRem:0.00}");
+
+        itemTracker.UpdateServerTimerObservations(
+            4010.0,
+            new Dictionary<uint, ServerTimerObservation> { [0x1000C001u] = ServerTimerObservation.NotOnCharacter },
+            null,
+            hydrationSucceeded: true,
+            now: 50.0);
+        itemTracker.UpdateHotbarItemCharges(new Dictionary<(int, int), int?> { [(5, 4)] = 0 });
+        var rdNoChg = itemTracker.EvaluateReadiness(itemDef, meta: null, currentSelfSp: 500, now: 50.0, out _, out int? itemChg, out _, out _);
+        CheckEqual(rdNoChg, CastReadinessKind.NoCharges, "Hotbar item with 0 charges/quantity reports NoCharges");
+        CheckEqual(itemChg, 0, "ChargesRemaining reports 0");
+
+        itemTracker.UpdateHotbarItemCharges(new Dictionary<(int, int), int?> { [(5, 4)] = 3 });
+        var rdReady = itemTracker.EvaluateReadiness(itemDef, meta: null, currentSelfSp: 500, now: 50.0, out _, out itemChg, out _, out _);
+        CheckEqual(rdReady, CastReadinessKind.Ready, "Hotbar item with 3 charges reports Ready");
+        CheckEqual(itemChg, 3, "ChargesRemaining reports 3");
+
+        // 7. Off-GCD personal cooldown (0x1000BEB8 = 5.0s, 0 shared GCD) jumping immediately at t=+0.10s MUST NOT prematurely release windup bridge!
+        var offGcdDefs = new[]
+        {
+            new BuffDefinition("offgcd-1", "Action Boost: Attack", BuffCategory.Essential, Hotbar: 1, Slot: 1),
+            new BuffDefinition("offgcd-2", "Action Boost: Defense", BuffCategory.Essential, Hotbar: 1, Slot: 2)
+        };
+        var offGcdMeta = new Dictionary<string, ResolvedBuffActionMeta>
+        {
+            ["offgcd-1"] = new(0x70040001u, [0x1000BEB8u]),
+            ["offgcd-2"] = new(0x70040002u, [0x1000BEB9u])
+        };
+        var offGcdEngine = new BuffQueueEngine();
+        var offGcdTracker = new BuffCooldownTracker { RequireHydratedTimers = true };
+        offGcdTracker.UpdateServerTimerObservations(
+            5000.0,
+            new Dictionary<uint, ServerTimerObservation>
+            {
+                [0x1000BEB8u] = ServerTimerObservation.NotOnCharacter,
+                [0x1000BEB9u] = ServerTimerObservation.NotOnCharacter
+            },
+            null,
+            hydrationSucceeded: true,
+            now: 60.0);
+        offGcdTracker.UpdateGlobalCastState(0.0, 0.0, 5000.0, 0, 0, false, 60.0, hydrationSucceeded: true);
+        offGcdEngine.Evaluate(offGcdDefs, Array.Empty<ActiveBuffObservation>(), zeroDelaySettings, offGcdTracker, false, false, 60.0, offGcdMeta);
+        offGcdEngine.StartOrToggleCastSequence(null, 60.0, zeroDelaySettings);
+        Check(offGcdEngine.TryStepCastSequence(zeroDelaySettings, 60.0, out _, out _), "Off-GCD sequence dispatches Buff #1");
+        offGcdEngine.RecordSequenceAttemptDispatched("offgcd-1", 60.0, offGcdTracker);
+        offGcdEngine.ConfirmSequenceAttemptClicked("offgcd-1", 60.01, zeroDelaySettings, offGcdTracker, offGcdDefs[0], offGcdMeta["offgcd-1"], alreadyLanded: false);
+
+        // At t=60.10 (+0.09s): personal timer 0x1000BEB8 jumps to 5.0s while shared GCD is 0.0s and buff has NOT landed yet!
+        offGcdTracker.UpdateServerTimerObservations(
+            5000.10,
+            new Dictionary<uint, ServerTimerObservation>
+            {
+                [0x1000BEB8u] = ServerTimerObservation.Present(5005.10),
+                [0x1000BEB9u] = ServerTimerObservation.NotOnCharacter
+            },
+            null,
+            hydrationSucceeded: true,
+            now: 60.10);
+        offGcdTracker.UpdateGlobalCastState(0.0, 0.0, 5000.10, 0, 0, false, 60.10, hydrationSucceeded: true);
+        offGcdEngine.Evaluate(offGcdDefs, Array.Empty<ActiveBuffObservation>(), zeroDelaySettings, offGcdTracker, false, false, 60.10, offGcdMeta);
+        Check(!offGcdTracker.EvaluateGlobalCastGate(60.10).CanCastNow,
+            "Immediate personal cooldown jump (0 shared GCD) at +0.10s must NOT prematurely clear windup bridge mid-animation");
+        Check(!offGcdEngine.TryStepCastSequence(zeroDelaySettings, 60.10, out _, out _),
+            "Off-GCD Buff #2 must NOT clip Buff #1 at +0.10s before Buff #1 lands");
+
+        // At t=60.45 (+0.44s): Buff #1 lands -> HasBuffLanded releases windup bridge immediately (zero 1.25s floor!)
+        offGcdEngine.Evaluate(
+            offGcdDefs,
+            [new ActiveBuffObservation(9901, 0x6A000001, "Action Boost: Attack", 20.0, 20.0, false, false)],
+            zeroDelaySettings,
+            offGcdTracker,
+            false,
+            false,
+            60.45,
+            offGcdMeta);
+        Check(offGcdTracker.EvaluateGlobalCastGate(60.45).CanCastNow,
+            "Buff #1 landing at +0.45s immediately releases off-GCD windup bridge");
+        Check(offGcdEngine.TryStepCastSequence(zeroDelaySettings, 60.45, out var offGcdStep2, out _) && offGcdStep2!.Status.Definition.Id == "offgcd-2",
+            "Off-GCD Buff #2 fires cleanly as soon as Buff #1 lands at +0.45s");
+
+        // Also verify: if CastSequence confirms Buff #2 via hydrated personal timer (0 shared GCD, no OnRunScript), bridge STILL arms!
+        offGcdEngine.RecordSequenceAttemptDispatched("offgcd-2", 60.45, offGcdTracker);
+        offGcdTracker.UpdateServerTimerObservations(
+            5000.55,
+            new Dictionary<uint, ServerTimerObservation>
+            {
+                [0x1000BEB8u] = ServerTimerObservation.Present(5005.10),
+                [0x1000BEB9u] = ServerTimerObservation.Present(5005.55)
+            },
+            null,
+            hydrationSucceeded: true,
+            now: 60.55);
+        offGcdTracker.UpdateGlobalCastState(0.0, 0.0, 5000.55, 0, 0, false, 60.55, hydrationSucceeded: true);
+        offGcdEngine.Evaluate(
+            offGcdDefs,
+            [new ActiveBuffObservation(9901, 0x6A000001, "Action Boost: Attack", 19.9, 20.0, false, false)],
+            zeroDelaySettings,
+            offGcdTracker,
+            false,
+            false,
+            60.55,
+            offGcdMeta);
+        Check(offGcdEngine.ActiveSequenceBuffId is null && offGcdTracker.IsCastWindupBridgeActiveFor("offgcd-2", 60.55),
+            "Personal-timer confirmation with 0 shared GCD arms windup bridge until buff lands");
+
+        // 8. Learned slow cast (LearnedCastWindupSeconds = 1.45s > 1.0s shared GCD) MUST NOT be cut off at 1.0s when 0x10001DCE jumps!
+        var slowDefs = new[]
+        {
+            new BuffDefinition("slow-1", "Greater Evolution - Fox", BuffCategory.Essential, Hotbar: 1, Slot: 1, LearnedCastWindupSeconds: 1.45).Normalize(),
+            new BuffDefinition("slow-2", "Elemental Skin", BuffCategory.Essential, Hotbar: 1, Slot: 2)
+        };
+        var slowEngine = new BuffQueueEngine();
+        var slowTracker = new BuffCooldownTracker();
+        slowTracker.UpdateGlobalCastState(0.0, 0.0, 6000.0, 0, 0, false, 70.0, hydrationSucceeded: true);
+        slowEngine.Evaluate(slowDefs, Array.Empty<ActiveBuffObservation>(), zeroDelaySettings, slowTracker, false, false, 70.0);
+        slowEngine.StartOrToggleCastSequence(null, 70.0, zeroDelaySettings);
+        slowEngine.RecordSequenceAttemptDispatched("slow-1", 70.0, slowTracker);
+        slowEngine.ConfirmSequenceAttemptClicked("slow-1", 70.02, zeroDelaySettings, slowTracker, slowDefs[0], null, alreadyLanded: false);
+
+        // At t=70.10: shared 1.0s spell GCD (0x10001DCE) jumps (expires at serverTs 6001.00 -> mono 71.00)
+        slowTracker.UpdateGlobalCastState(serverSpellGcdExpiry: 6001.00, serverActionGcdExpiry: 0.0, serverNow: 6000.10, 0, 0, false, 70.10, hydrationSucceeded: true);
+        Check(slowTracker.IsCastWindupBridgeActiveFor("slow-1", 70.10),
+            "1.0s server GCD jump at +0.10s must NOT wipe out 1.45s LearnedCastWindupSeconds bridge");
+        // At t=71.10 (after 1.0s GCD has expired, but before 1.45s windup or buff landing!): gate MUST still hold!
+        slowTracker.UpdateGlobalCastState(0.0, 0.0, 6001.10, 0, 0, false, 71.10, hydrationSucceeded: true);
+        slowEngine.Evaluate(slowDefs, Array.Empty<ActiveBuffObservation>(), zeroDelaySettings, slowTracker, false, false, 71.10);
+        Check(!slowTracker.EvaluateGlobalCastGate(71.10).CanCastNow,
+            "LearnedCastWindupSeconds = 1.45s must continue holding gate at +1.10s after 1.0s GCD expires");
+        Check(!slowEngine.TryStepCastSequence(zeroDelaySettings, 71.10, out _, out _),
+            "Buff #2 must NOT clip 1.45s learned slow cast at +1.10s");
+        // When slow buff lands at t=71.35 (or after 71.45s), gate opens immediately!
+        slowEngine.Evaluate(
+            slowDefs,
+            [new ActiveBuffObservation(9902, 0x6A000002, "Greater Evolution - Fox", 300.0, 300.0, false, false)],
+            zeroDelaySettings,
+            slowTracker,
+            false,
+            false,
+            71.35);
+        Check(slowTracker.EvaluateGlobalCastGate(71.35).CanCastNow,
+            "Slow cast landing at +1.35s releases 1.45s learned windup bridge immediately");
+
+        // Explicit user CastAnimationOverrideSeconds = 2.0s holds _localAnimationUntil even after buff lands
+        var userOverrideDef = new BuffDefinition("ovr-1", "Custom Slow Cast", BuffCategory.Essential, Hotbar: 1, Slot: 1, CastAnimationOverrideSeconds: 2.0).Normalize();
+        var ovrTracker = new BuffCooldownTracker();
+        var ovrEngine = new BuffQueueEngine();
+        ovrEngine.RecordCastDispatched("ovr-1", 80.0, 2.2, ovrTracker, userOverrideDef, null, 0.0, 0.0);
+        ovrEngine.Evaluate([userOverrideDef], [new ActiveBuffObservation(9903, 0x6A000003, "Custom Slow Cast", 300.0, 300.0, false, false)], zeroDelaySettings, ovrTracker, false, false, 80.5);
+        Check(!ovrTracker.EvaluateGlobalCastGate(81.5).CanCastNow && ovrTracker.EvaluateGlobalCastGate(81.5).Reason.StartsWith("Animation", StringComparison.Ordinal),
+            "Explicit CastAnimationOverrideSeconds = 2.0s holds _localAnimationUntil even after buff lands");
+        Check(ovrTracker.EvaluateGlobalCastGate(82.05).CanCastNow, "Explicit CastAnimationOverrideSeconds opens at +2.05s");
+
+        // 9. Moonsea_Warned_Panther.json real-world character profile 100% backwards-compatible round-trip
+        string pantherTmpDir = Path.Combine(Path.GetTempPath(), "bb-v130-panther-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var pantherStore = new SettingsStore(pantherTmpDir);
+            string charPath = pantherStore.GetCharacterConfigPath("Moonsea_Warned_Panther");
+            Directory.CreateDirectory(Path.GetDirectoryName(charPath)!);
+            File.WriteAllText(charPath, """
+            {
+              "PluginEnabled": true,
+              "HudStyle": "CompactPill",
+              "FontSizePixels": 15,
+              "GlobalCooldownFloorSeconds": 0,
+              "CastAnimationDelaySeconds": 0,
+              "CooldownTimingSchemaVersion": 2,
+              "SingleButtonCastAll": true,
+              "Buffs": [
+                {
+                  "Id": "greater-liquid-courage",
+                  "DisplayName": "Greater Liquid Courage",
+                  "Category": "Essential",
+                  "Hotbar": 5,
+                  "Slot": 6,
+                  "ActionDid": 0,
+                  "EffectDids": [],
+                  "EarlyRefreshSeconds": 0,
+                  "CooldownOverrideSeconds": 0,
+                  "Enabled": true,
+                  "CastAnimationOverrideSeconds": 0,
+                  "ExtendMode": "Standard",
+                  "IsHotbar": true,
+                  "IsDirectAction": false,
+                  "IsCastConfigured": true
+                },
+                {
+                  "Id": "displacement-draught",
+                  "DisplayName": "Displacement Draught",
+                  "Category": "Essential",
+                  "Hotbar": 8,
+                  "Slot": 10,
+                  "ActionDid": 0,
+                  "EffectDids": [1879074082],
+                  "EarlyRefreshSeconds": 0,
+                  "CooldownOverrideSeconds": 0,
+                  "Enabled": true,
+                  "CastAnimationOverrideSeconds": 0,
+                  "ExtendMode": "Standard",
+                  "IsHotbar": true,
+                  "IsDirectAction": false,
+                  "IsCastConfigured": true
+                }
+              ]
+            }
+            """);
+
+            Settings loadedPanther = pantherStore.LoadForCharacter("Moonsea_Warned_Panther")!;
+            CheckEqual(loadedPanther.Buffs.Length, 2, "Moonsea_Warned_Panther profile loads both buffs");
+            CheckEqual(loadedPanther.Buffs[0].Id, "greater-liquid-courage", "First buff ID preserved");
+            CheckEqual(loadedPanther.Buffs[0].Hotbar, 5, "First buff Hotbar=5 preserved");
+            CheckEqual(loadedPanther.Buffs[0].Slot, 6, "First buff Slot=6 preserved");
+            CheckEqual(loadedPanther.Buffs[0].LearnedTimerPropIds!.Length, 0, "Legacy buff LearnedTimerPropIds defaults to empty");
+            CheckEqual(loadedPanther.Buffs[0].LearnedCastWindupSeconds, 0.0, "Legacy buff LearnedCastWindupSeconds defaults to 0.0");
+            CheckEqual(loadedPanther.Buffs[1].EffectDids![0], 1879074082, "Second buff EffectDid preserved");
+
+            loadedPanther.Buffs[0] = loadedPanther.Buffs[0]
+                .WithLearnedTimerPropIds([0x1000BEB8u])
+                .WithLearnedCastWindup(1.12);
+            pantherStore.SaveForCharacter("Moonsea_Warned_Panther", loadedPanther);
+
+            Settings reloadedPanther = pantherStore.LoadForCharacter("Moonsea_Warned_Panther")!;
+            CheckEqual(reloadedPanther.Buffs[0].LearnedTimerPropIds![0], 0x1000BEB8u, "Saved LearnedTimerPropIds round-trips cleanly");
+            CheckEqual(reloadedPanther.Buffs[0].LearnedCastWindupSeconds, 1.12, "Saved LearnedCastWindupSeconds round-trips cleanly");
+            CheckEqual(reloadedPanther.Buffs[1].EffectDids![0], 1879074082, "Sibling buff preserved untouched");
+        }
+        finally
+        {
+            try { Directory.Delete(pantherTmpDir, recursive: true); } catch { }
+        }
     }
 }

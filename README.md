@@ -82,13 +82,13 @@ Buff Bot resolves each action's 3 cooldown timer property IDs (`0x10001DCA`, `0x
 ### 3. Priority Re-Evaluation & `0.5s` Retry-Until-Dungeon-Helper-Confirms
 During `Cast All` / `Cast Category`, Buff Bot never assumes a hotbar click succeeded on the first try if your previous animation was still finishing:
 - It always re-checks the **most urgent ready buff** in priority order (`Core` > armed `Pre-Fight` > `Secondary`) on every tick, so if a Core buff expires while an Optional buff is retrying, the Core buff fires immediately without waiting on the Optional buff's retry timer.
-- For the top urgent buff, it retries every **`0.5s`** (`CastRetryIntervalSeconds`, configurable `0.25s`–`2.0s`) until **Dungeon Helper confirms the cast was actually clicked, started, or landed** via any of:
-  - `OnHotbarUsage` (matching slot)
-  - `OnRunScript`
-  - `OnProgressStart`
-  - Live cast stage (`0x10000B7B` / `0x10001A79`), GCD (`0x10001DCE` / `0x10001DCF`), or cooldown timer update
+- For the top urgent buff, it retries every **`0.5s`** (`CastRetryIntervalSeconds`, configurable `0.25s`–`2.0s`) until **Dungeon Helper confirms genuine server/engine cast acceptance** via any of:
+  - `OnRunScript` (on self)
+  - `OnProgressStart` or live cast stage (`0x10000B7B` / `0x10001A79`)
+  - Post-attempt hydrated server GCD (`0x10001DCE` / `0x10001DCF`) jump or personal/learned cooldown timer becoming active
   - Target active effect appearing/refreshing on your buff bar
-- Once confirmed, Buff Bot advances smoothly to the next buff after the cast animation and GCD clear.
+- Once confirmed before landing, a smart **Post-Confirm Cast-Windup Bridge** holds the cast gate until the buff lands, a post-confirm hydrated tick observes server GCD / personal cooldown active (zero extra floor on instant skills!), or the windup cap expires (preventing mid-throw interrupts on delayed-timer abilities such as Alchemist bottles).
+- **Hybrid Cast-Learning & "Record My Buffs" (`/bb record [on|off]` / `/bb learn [on|off]`)**: Passively diffs `me.UpdateAsync()` cooldown timers (`LearnedTimerPropIds`) and cast windups (`LearnedCastWindupSeconds`) after casts so even custom/item/multi-selector timers hydrate reliably, and offers a one-click **`[Record My Buffs]`** mode that watches manual hotbar casts, auto-adds `Core` vs `Pre-Fight` (`<= 60s`) buffs without duplicates, and resolves hotbar items/scrolls/potions/clickies (`0x10001AE9`, `0x10000026`, `0x100018E4`, `0x100018EC`) plus multi-selector spells (`0x10002CB1` / `0x10002CB2`).
 - **Bounded Retry Cap (`MaxRetriesPerBuff = 10`)**: If a buff is uncastable (e.g., missing spell components, silenced, or blocked), it skips cleanly after 10 attempts (`5.0s` at `0.5s`) and continues to the rest of your queue instead of hanging.
 
 ### 4. Instant Hard-Stop on User Action (`StopCastAllOnUserAction = true`)
@@ -129,6 +129,7 @@ You are always in immediate control. On DH 5, all movement/combat detection is *
 | `/bb castall [core\|opt\|prep]` | Start or toggle auto-paced **Cast All** (unified queue, or restricted to `core`, `opt`, or `prep`) |
 | `/bb single [on\|off]` | Toggle or set `SingleButtonCastAll` (default `on`: `Ctrl+Shift+B` & Micro-HUD click cast full queue sequentially) |
 | `/bb stop` | Immediately stop any active **Cast All** sequence |
+| `/bb record [on\|off]` | Toggle or set **Record My Buffs** learning mode (alias: `/bb learn [on\|off]`) — cast buffs normally on your hotbars to auto-add them (`Core` vs `Pre-Fight` `<= 60s`) and learn effect DIDs, cooldown timers, and cast windups |
 | `/bb extend <buff\|index> <on\|off\|std>` | Set per-buff Extend Spell metamagic (`AlwaysOn`, `AlwaysOff`, or `Standard`; requires Extend Spell feat) |
 | `/bb retry <0.25-2.0>` | Set `CastRetryIntervalSeconds` (Cast All retry cadence in seconds) |
 | `/bb delay <0.0-4.0>` | Set `CastAnimationDelaySeconds` (global cast animation pacing delay in seconds) |

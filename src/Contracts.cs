@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
+using System.Text.Json.Serialization;
 
 namespace VoK.BuffBot;
 
@@ -506,21 +507,89 @@ public sealed class HotkeyMatcher
     }
 }
 
-public sealed record BuffDefinition(
-    string Id,
-    string DisplayName,
-    BuffCategory Category = BuffCategory.Essential,
-    int Hotbar = 0,
-    int Slot = 1,
-    uint ActionDid = 0,
-    int[]? EffectDids = null,
-    double EarlyRefreshSeconds = 0.0,
-    double CooldownOverrideSeconds = 0.0,
-    bool Enabled = true,
-    double CastAnimationOverrideSeconds = 0.0,
-    BuffExtendMode ExtendMode = BuffExtendMode.Standard)
+public sealed record BuffDefinition
 {
     public const int MaxEffectDids = 16;
+    public const int MaxLearnedTimerPropIds = 8;
+
+    public string Id { get; init; }
+    public string DisplayName { get; init; }
+    public BuffCategory Category { get; init; }
+    public int Hotbar { get; init; }
+    public int Slot { get; init; }
+    public uint ActionDid { get; init; }
+    public int[]? EffectDids { get; init; }
+    public double EarlyRefreshSeconds { get; init; }
+    public double CooldownOverrideSeconds { get; init; }
+    public bool Enabled { get; init; }
+    public double CastAnimationOverrideSeconds { get; init; }
+    public BuffExtendMode ExtendMode { get; init; }
+    public uint[]? LearnedTimerPropIds { get; init; }
+    public double LearnedCastWindupSeconds { get; init; }
+
+    [JsonConstructor]
+    public BuffDefinition(
+        string Id,
+        string DisplayName,
+        BuffCategory Category = BuffCategory.Essential,
+        int Hotbar = 0,
+        int Slot = 1,
+        uint ActionDid = 0,
+        int[]? EffectDids = null,
+        double EarlyRefreshSeconds = 0.0,
+        double CooldownOverrideSeconds = 0.0,
+        bool Enabled = true,
+        double CastAnimationOverrideSeconds = 0.0,
+        BuffExtendMode ExtendMode = BuffExtendMode.Standard,
+        uint[]? LearnedTimerPropIds = null,
+        double LearnedCastWindupSeconds = 0.0)
+    {
+        this.Id = Id;
+        this.DisplayName = DisplayName;
+        this.Category = Category;
+        this.Hotbar = Hotbar;
+        this.Slot = Slot;
+        this.ActionDid = ActionDid;
+        this.EffectDids = EffectDids;
+        this.EarlyRefreshSeconds = EarlyRefreshSeconds;
+        this.CooldownOverrideSeconds = CooldownOverrideSeconds;
+        this.Enabled = Enabled;
+        this.CastAnimationOverrideSeconds = CastAnimationOverrideSeconds;
+        this.ExtendMode = ExtendMode;
+        this.LearnedTimerPropIds = LearnedTimerPropIds;
+        this.LearnedCastWindupSeconds = LearnedCastWindupSeconds;
+    }
+
+    public BuffDefinition(
+        string id,
+        string displayName,
+        BuffCategory category,
+        int hotbar,
+        int slot,
+        uint actionDid,
+        int[]? effectDids,
+        double earlyRefreshSeconds,
+        double cooldownOverrideSeconds,
+        bool enabled,
+        double castAnimationOverrideSeconds,
+        BuffExtendMode extendMode)
+        : this(
+            id,
+            displayName,
+            category,
+            hotbar,
+            slot,
+            actionDid,
+            effectDids,
+            earlyRefreshSeconds,
+            cooldownOverrideSeconds,
+            enabled,
+            castAnimationOverrideSeconds,
+            extendMode,
+            null,
+            0.0)
+    {
+    }
 
     public bool IsHotbar => Hotbar is >= 1 and <= 20 && Slot is >= 1 and <= 10;
     public bool IsDirectAction => !IsHotbar && ActionDid > 0;
@@ -557,6 +626,10 @@ public sealed record BuffDefinition(
         BuffExtendMode extendMode = Enum.IsDefined(ExtendMode) ? ExtendMode : BuffExtendMode.Standard;
 
         int[] normalizedDids = NormalizeEffectDids(EffectDids);
+        uint[] normalizedLearnedTimers = NormalizeLearnedTimerPropIds(LearnedTimerPropIds);
+        double learnedWindup = double.IsFinite(LearnedCastWindupSeconds)
+            ? Math.Clamp(Math.Round(LearnedCastWindupSeconds, 2), 0.0, 6.0)
+            : 0.0;
 
         return new BuffDefinition(
             cleanId,
@@ -570,7 +643,9 @@ public sealed record BuffDefinition(
             cdOverride,
             Enabled,
             animOverride,
-            extendMode);
+            extendMode,
+            normalizedLearnedTimers,
+            learnedWindup);
     }
 
     public BuffDefinition DeepCopy() => Normalize();
@@ -597,6 +672,48 @@ public sealed record BuffDefinition(
         return norm with { EffectDids = next };
     }
 
+    public BuffDefinition WithLearnedTimerPropIds(IEnumerable<uint>? timerIds)
+    {
+        var norm = Normalize();
+        if (timerIds is null)
+            return norm;
+
+        uint[] existing = norm.LearnedTimerPropIds ?? Array.Empty<uint>();
+        if (existing.Length >= MaxLearnedTimerPropIds)
+            return norm;
+
+        var seen = new HashSet<uint>(existing);
+        var list = new List<uint>(Math.Min(MaxLearnedTimerPropIds, existing.Length + 4));
+        list.AddRange(existing);
+        bool added = false;
+
+        foreach (uint tid in timerIds)
+        {
+            if (list.Count >= MaxLearnedTimerPropIds)
+                break;
+            if (tid != 0 && seen.Add(tid))
+            {
+                list.Add(tid);
+                added = true;
+            }
+        }
+
+        return added ? norm with { LearnedTimerPropIds = list.ToArray() } : norm;
+    }
+
+    public BuffDefinition WithLearnedCastWindup(double seconds)
+    {
+        var norm = Normalize();
+        if (!double.IsFinite(seconds) || seconds <= 0.0)
+            return norm;
+
+        double clamped = Math.Clamp(Math.Round(seconds, 2), 0.0, 6.0);
+        if (Math.Abs(clamped - norm.LearnedCastWindupSeconds) < 0.005)
+            return norm;
+
+        return norm with { LearnedCastWindupSeconds = clamped };
+    }
+
     public string FormatCastSource()
     {
         if (IsHotbar)
@@ -621,6 +738,23 @@ public sealed record BuffDefinition(
         }
 
         return list.Count > 0 ? list.ToArray() : Array.Empty<int>();
+    }
+
+    private static uint[] NormalizeLearnedTimerPropIds(uint[]? raw)
+    {
+        if (raw is null || raw.Length == 0)
+            return Array.Empty<uint>();
+
+        var seen = new HashSet<uint>();
+        var list = new List<uint>(Math.Min(raw.Length, MaxLearnedTimerPropIds));
+        for (int i = 0; i < raw.Length && list.Count < MaxLearnedTimerPropIds; i++)
+        {
+            uint tid = raw[i];
+            if (tid != 0 && seen.Add(tid))
+                list.Add(tid);
+        }
+
+        return list.Count > 0 ? list.ToArray() : Array.Empty<uint>();
     }
 
     private static string SanitizeId(string? raw)
@@ -764,6 +898,9 @@ public sealed class BuffCooldownTracker
     public const double DefaultSnoozeSeconds = 60.0;
     public const double MaxServerProjectionSeconds = 30.0;
     public const double ServerCooldownEpsilonSeconds = 0.05;
+    public const double DefaultCastWindupBridgeSeconds = 1.25;
+    public const double MinCastWindupBridgeSeconds = 0.25;
+    public const double MaxCastWindupBridgeSeconds = 4.0;
 
     private readonly Dictionary<(int Hotbar, int Slot), double> _localHotbarUntil = new();
     private readonly Dictionary<uint, double> _localActionUntil = new();
@@ -775,29 +912,86 @@ public sealed class BuffCooldownTracker
     private readonly HashSet<uint> _hydratedServerTimers = new();
     private readonly Dictionary<uint, int> _chargeValues = new();
     private readonly HashSet<uint> _everPositiveChargeProps = new();
+    private readonly Dictionary<(int Hotbar, int Slot), int> _hotbarItemCharges = new();
     private readonly Dictionary<string, double> _pendingCastUntil = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, double> _snoozeUntil = new(StringComparer.OrdinalIgnoreCase);
 
     private double _lastServerTimestamp;
     private double _lastServerSampleMono;
+    private double _lastHydratedServerSampleMono = double.NegativeInfinity;
     private bool _lastHydrationFailed;
 
     public bool RequireHydratedTimers { get; set; }
 
+    public double LastHydratedServerSampleMono => _lastHydratedServerSampleMono;
+    public double LastGlobalHydratedSampleMono => _lastGlobalHydratedSampleMono;
+
     public bool TryGetServerTimerObservation(uint timerPropId, out ServerTimerObservation observation) =>
         _serverTimerObservations.TryGetValue(timerPropId, out observation);
 
-    // Global Cast Gate state (server GCD timers + server cast/effect stages + progress bar + local animation/GCD floor)
+    public static uint[] MergeTimerPropIds(uint[]? primary, uint[]? secondary)
+    {
+        int pLen = primary?.Length ?? 0;
+        int sLen = secondary?.Length ?? 0;
+        if (pLen == 0 && sLen == 0)
+            return Array.Empty<uint>();
+
+        var seen = new HashSet<uint>();
+        var list = new List<uint>(pLen + sLen);
+        if (primary is not null)
+        {
+            for (int i = 0; i < primary.Length; i++)
+            {
+                uint tid = primary[i];
+                if (tid != 0 && seen.Add(tid))
+                    list.Add(tid);
+            }
+        }
+        if (secondary is not null)
+        {
+            for (int i = 0; i < secondary.Length; i++)
+            {
+                uint tid = secondary[i];
+                if (tid != 0 && seen.Add(tid))
+                    list.Add(tid);
+            }
+        }
+        return list.Count > 0 ? list.ToArray() : Array.Empty<uint>();
+    }
+
+    public Dictionary<uint, double> SnapshotServerTimerExpiries()
+    {
+        var copy = new Dictionary<uint, double>(_serverTimerExpiry.Count + 2);
+        foreach (var kv in _serverTimerExpiry)
+        {
+            if (kv.Key != 0 && double.IsFinite(kv.Value) && kv.Value > 0.0)
+                copy[kv.Key] = kv.Value;
+        }
+        if (double.IsFinite(_serverSpellGcdExpiry) && _serverSpellGcdExpiry > 0.0)
+            copy[SpellGlobalCooldownTimerPropId] = _serverSpellGcdExpiry;
+        if (double.IsFinite(_serverActionGcdExpiry) && _serverActionGcdExpiry > 0.0)
+            copy[ActionGlobalCooldownTimerPropId] = _serverActionGcdExpiry;
+        return copy;
+    }
+
+    // Global Cast Gate state (server GCD timers + server cast/effect stages + progress bar + local animation/GCD floor + post-confirm windup bridge)
     private double _serverSpellGcdExpiry;
     private double _serverActionGcdExpiry;
     private double _lastGlobalServerNow;
     private double _lastGlobalSampleMono;
+    private double _lastGlobalHydratedSampleMono = double.NegativeInfinity;
     private int? _spellCastStage;
     private int? _actionEffectStage;
     private bool _progressBarActive;
     private double _progressBarStartedAt = double.NegativeInfinity;
     private double _localAnimationUntil;
     private double _localGcdFloorUntil;
+    private string? _windupBridgeBuffId;
+    private double _windupBridgeConfirmMono = double.NegativeInfinity;
+    private double _windupBridgeUntil = double.NegativeInfinity;
+    private uint[]? _windupBridgeTimerPropIds;
+    private HashSet<uint>? _windupBridgePostConfirmInactiveTimers;
+    private bool _windupBridgeAllowServerGcdRelease = true;
 
     public void RecordLocalCooldown(int hotbar1, int slot1, uint actionDid, double cooldownSeconds, double now)
     {
@@ -908,6 +1102,11 @@ public sealed class BuffCooldownTracker
             _lastServerSampleMono = double.IsFinite(now) ? now : 0.0;
         }
 
+        if (hydrationSucceeded && double.IsFinite(now))
+        {
+            _lastHydratedServerSampleMono = now;
+        }
+
         _lastHydrationFailed = !hydrationSucceeded;
 
         if (timerObservations is not null)
@@ -947,6 +1146,64 @@ public sealed class BuffCooldownTracker
                         break;
                 }
             }
+
+            // Release active post-confirm windup bridge when:
+            // - For unlearned fallback bridges (_windupBridgeAllowServerGcdRelease == true): a post-confirm hydrated tick
+            //   observes shared server GCD (> 0.05s), handing off seamlessly to EvaluateGlobalCastGate's GCD tracking.
+            // - For delayed-impact personal timers (e.g. Alchemist bottles with 0 shared GCD): a personal/learned timer was
+            //   first observed inactive post-confirm (mid-throw) and subsequently transitions to active (> 0.05s) on impact.
+            //   (Immediate personal timers that jump at t=0.1s with 0 shared GCD were never inactive post-confirm, so they
+            //   do NOT prematurely cut off an in-flight cast animation before the buff lands!)
+            if (_windupBridgeBuffId is not null
+                && hydrationSucceeded
+                && double.IsFinite(serverTimestamp) && serverTimestamp > 0.0
+                && double.IsFinite(now) && now > _windupBridgeConfirmMono)
+            {
+                bool releaseBridge = false;
+                if (_windupBridgeAllowServerGcdRelease
+                    && ((timerObservations.TryGetValue(SpellGlobalCooldownTimerPropId, out var sgObs)
+                            && sgObs.Kind == ServerTimerStateKind.Present
+                            && sgObs.RawEndsAt > serverTimestamp + ServerCooldownEpsilonSeconds)
+                        || (timerObservations.TryGetValue(ActionGlobalCooldownTimerPropId, out var agObs)
+                            && agObs.Kind == ServerTimerStateKind.Present
+                            && agObs.RawEndsAt > serverTimestamp + ServerCooldownEpsilonSeconds)))
+                {
+                    releaseBridge = true;
+                }
+                else if (_windupBridgeTimerPropIds is { Length: > 0 } bridgeTimers)
+                {
+                    for (int i = 0; i < bridgeTimers.Length; i++)
+                    {
+                        uint tid = bridgeTimers[i];
+                        if (tid is SpellGlobalCooldownTimerPropId or ActionGlobalCooldownTimerPropId)
+                            continue;
+                        if (!timerObservations.TryGetValue(tid, out var btObs))
+                            continue;
+
+                        if (btObs.Kind == ServerTimerStateKind.NotOnCharacter
+                            || (btObs.Kind == ServerTimerStateKind.Present
+                                && double.IsFinite(btObs.RawEndsAt)
+                                && btObs.RawEndsAt <= serverTimestamp + ServerCooldownEpsilonSeconds))
+                        {
+                            _windupBridgePostConfirmInactiveTimers ??= new HashSet<uint>();
+                            _windupBridgePostConfirmInactiveTimers.Add(tid);
+                        }
+                        else if (btObs.Kind == ServerTimerStateKind.Present
+                            && btObs.RawEndsAt > serverTimestamp + ServerCooldownEpsilonSeconds
+                            && _windupBridgePostConfirmInactiveTimers is not null
+                            && _windupBridgePostConfirmInactiveTimers.Contains(tid))
+                        {
+                            releaseBridge = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (releaseBridge)
+                {
+                    ClearCastWindupBridge();
+                }
+            }
         }
 
         if (chargeObservations is not null)
@@ -968,6 +1225,27 @@ public sealed class BuffCooldownTracker
                     _chargeValues[kv.Key] = 0;
                 }
             }
+        }
+    }
+
+    public void UpdateHotbarItemCharges(
+        IReadOnlyDictionary<(int Hotbar, int Slot), int?>? itemCharges,
+        bool replaceExisting = true)
+    {
+        if (replaceExisting)
+            _hotbarItemCharges.Clear();
+
+        if (itemCharges is null)
+            return;
+
+        foreach (var kv in itemCharges)
+        {
+            if (kv.Key.Hotbar is < 1 or > 20 || kv.Key.Slot is < 1 or > 10)
+                continue;
+            if (kv.Value is int count)
+                _hotbarItemCharges[kv.Key] = Math.Max(0, count);
+            else if (!replaceExisting)
+                _hotbarItemCharges.Remove(kv.Key);
         }
     }
 
@@ -1050,7 +1328,7 @@ public sealed class BuffCooldownTracker
         snoozeRemaining = GetSnoozeRemaining(def.Id, now);
         pendingRemaining = GetPendingCastRemaining(def.Id, now);
         ComputeCooldownState(def, meta, now, out cooldownRemaining, out bool cooldownUnreadable);
-        chargesRemaining = ComputeObservedCharges(meta);
+        chargesRemaining = ComputeObservedCharges(def, meta);
 
         if (snoozeRemaining > 0.0)
             return CastReadinessKind.Snoozed;
@@ -1088,22 +1366,36 @@ public sealed class BuffCooldownTracker
         int? spellCastStage,
         int? actionEffectStage,
         bool progressActive,
-        double monotonicNow)
+        double monotonicNow,
+        bool hydrationSucceeded = true)
     {
         double now = double.IsFinite(monotonicNow) ? monotonicNow : 0.0;
 
-        if (double.IsFinite(serverNow) && serverNow > 0.0)
+        if (hydrationSucceeded && double.IsFinite(serverNow) && serverNow > 0.0)
         {
             _lastGlobalServerNow = serverNow;
             _lastGlobalSampleMono = now;
+            _lastGlobalHydratedSampleMono = now;
             _serverSpellGcdExpiry = double.IsFinite(serverSpellGcdExpiry) && serverSpellGcdExpiry > 0.0
                 ? serverSpellGcdExpiry
                 : 0.0;
             _serverActionGcdExpiry = double.IsFinite(serverActionGcdExpiry) && serverActionGcdExpiry > 0.0
                 ? serverActionGcdExpiry
                 : 0.0;
+
+            if (_windupBridgeBuffId is not null
+                && _windupBridgeAllowServerGcdRelease
+                && now > _windupBridgeConfirmMono)
+            {
+                double spellRem = _serverSpellGcdExpiry > serverNow ? _serverSpellGcdExpiry - serverNow : 0.0;
+                double actionRem = _serverActionGcdExpiry > serverNow ? _serverActionGcdExpiry - serverNow : 0.0;
+                if (Math.Max(spellRem, actionRem) > GlobalGateEpsilonSeconds)
+                {
+                    ClearCastWindupBridge();
+                }
+            }
         }
-        else
+        else if (hydrationSucceeded)
         {
             if (double.IsFinite(serverSpellGcdExpiry) && serverSpellGcdExpiry <= 0.0)
                 _serverSpellGcdExpiry = 0.0;
@@ -1111,11 +1403,85 @@ public sealed class BuffCooldownTracker
                 _serverActionGcdExpiry = 0.0;
         }
 
-        _spellCastStage = spellCastStage;
-        _actionEffectStage = actionEffectStage;
+        if (hydrationSucceeded)
+        {
+            _spellCastStage = spellCastStage;
+            _actionEffectStage = actionEffectStage;
+        }
 
         SetProgressBarActive(progressActive, now);
     }
+
+    public void RecordCastWindupBridge(
+        string buffId,
+        double confirmMono,
+        double windupSeconds,
+        IReadOnlyList<uint>? timerPropIds = null,
+        bool allowServerGcdRelease = true,
+        double? castStartMono = null)
+    {
+        if (string.IsNullOrWhiteSpace(buffId) || !double.IsFinite(confirmMono))
+            return;
+
+        double clamped = double.IsFinite(windupSeconds)
+            ? Math.Clamp(windupSeconds, MinCastWindupBridgeSeconds, MaxCastWindupBridgeSeconds)
+            : DefaultCastWindupBridgeSeconds;
+
+        double anchorMono = castStartMono is double cs && double.IsFinite(cs)
+            ? Math.Min(confirmMono, cs)
+            : confirmMono;
+
+        _windupBridgeBuffId = buffId;
+        _windupBridgeConfirmMono = confirmMono;
+        _windupBridgeUntil = Math.Max(confirmMono, anchorMono + clamped);
+        _windupBridgeAllowServerGcdRelease = allowServerGcdRelease;
+        _windupBridgePostConfirmInactiveTimers = null;
+
+        if (timerPropIds is { Count: > 0 })
+        {
+            var list = new List<uint>(timerPropIds.Count);
+            var seen = new HashSet<uint>();
+            for (int i = 0; i < timerPropIds.Count; i++)
+            {
+                uint tid = timerPropIds[i];
+                if (tid != 0 && seen.Add(tid))
+                    list.Add(tid);
+            }
+            _windupBridgeTimerPropIds = list.Count > 0 ? list.ToArray() : null;
+        }
+        else
+        {
+            _windupBridgeTimerPropIds = null;
+        }
+    }
+
+    public void ClearCastWindupBridge(string? buffId = null)
+    {
+        if (buffId is null
+            || (_windupBridgeBuffId is not null && string.Equals(_windupBridgeBuffId, buffId, StringComparison.OrdinalIgnoreCase)))
+        {
+            _windupBridgeBuffId = null;
+            _windupBridgeConfirmMono = double.NegativeInfinity;
+            _windupBridgeUntil = double.NegativeInfinity;
+            _windupBridgeTimerPropIds = null;
+            _windupBridgePostConfirmInactiveTimers = null;
+            _windupBridgeAllowServerGcdRelease = true;
+        }
+    }
+
+    public bool HasActiveCastWindupBridge(double monotonicNow)
+    {
+        if (_windupBridgeBuffId is null || !double.IsFinite(_windupBridgeUntil) || !double.IsFinite(monotonicNow))
+            return false;
+
+        return (_windupBridgeUntil - monotonicNow) > GlobalGateEpsilonSeconds;
+    }
+
+    public bool IsCastWindupBridgeActiveFor(string buffId, double monotonicNow) =>
+        !string.IsNullOrWhiteSpace(buffId)
+        && _windupBridgeBuffId is not null
+        && string.Equals(_windupBridgeBuffId, buffId, StringComparison.OrdinalIgnoreCase)
+        && HasActiveCastWindupBridge(monotonicNow);
 
     public void SetProgressBarActive(bool active, double monotonicNow)
     {
@@ -1215,6 +1581,19 @@ public sealed class BuffCooldownTracker
             return (false, wait, "Casting...");
         }
 
+        if (_windupBridgeBuffId is not null)
+        {
+            double bridgeRem = double.IsFinite(_windupBridgeUntil) && _windupBridgeUntil > now
+                ? _windupBridgeUntil - now
+                : 0.0;
+            if (bridgeRem > GlobalGateEpsilonSeconds)
+            {
+                return (false, Math.Max(bridgeRem, maxTimerRem), "Casting...");
+            }
+
+            ClearCastWindupBridge();
+        }
+
         if (maxTimerRem > GlobalGateEpsilonSeconds)
         {
             string reason;
@@ -1270,21 +1649,25 @@ public sealed class BuffCooldownTracker
         _hydratedServerTimers.Clear();
         _chargeValues.Clear();
         _everPositiveChargeProps.Clear();
+        _hotbarItemCharges.Clear();
         _pendingCastUntil.Clear();
         _snoozeUntil.Clear();
         _lastServerTimestamp = 0.0;
         _lastServerSampleMono = 0.0;
+        _lastHydratedServerSampleMono = double.NegativeInfinity;
         _lastHydrationFailed = false;
         _serverSpellGcdExpiry = 0.0;
         _serverActionGcdExpiry = 0.0;
         _lastGlobalServerNow = 0.0;
         _lastGlobalSampleMono = 0.0;
+        _lastGlobalHydratedSampleMono = double.NegativeInfinity;
         _spellCastStage = null;
         _actionEffectStage = null;
         _progressBarActive = false;
         _progressBarStartedAt = double.NegativeInfinity;
         _localAnimationUntil = 0.0;
         _localGcdFloorUntil = 0.0;
+        ClearCastWindupBridge();
     }
 
     private void ComputeCooldownState(BuffDefinition def, ResolvedBuffActionMeta? meta, double now, out double remaining, out bool unreadable)
@@ -1325,7 +1708,8 @@ public sealed class BuffCooldownTracker
 
         // 2. Authoritative hydrated server cooldown timers (3-way: NotOnCharacter / Present / ReadFailed)
         bool allServerTimersHydrated = false;
-        if (meta?.CooldownTimerPropIds is { Length: > 0 } timerIds)
+        uint[] timerIds = MergeTimerPropIds(meta?.CooldownTimerPropIds, def.LearnedTimerPropIds);
+        if (timerIds.Length > 0)
         {
             bool hasServerClock = _lastServerTimestamp > 0.0;
             double serverNow = 0.0;
@@ -1413,7 +1797,7 @@ public sealed class BuffCooldownTracker
         }
     }
 
-    private int? ComputeObservedCharges(ResolvedBuffActionMeta? meta)
+    private int? ComputeObservedCharges(BuffDefinition def, ResolvedBuffActionMeta? meta)
     {
         if (meta?.ChargePropId is uint explicitProp && explicitProp != 0)
         {
@@ -1421,6 +1805,9 @@ public sealed class BuffCooldownTracker
                 ? explicitCount
                 : null;
         }
+
+        if (def.IsHotbar && _hotbarItemCharges.TryGetValue((def.Hotbar, def.Slot), out int itemCharges))
+            return itemCharges;
 
         return null;
     }

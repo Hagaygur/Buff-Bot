@@ -66,6 +66,30 @@ public sealed class BuffQueueEngine
         return Math.Max(settings.PendingCastGraceSeconds, anim + 0.5);
     }
 
+    public static bool HasExplicitOrLearnedCastWindup(BuffDefinition? definition, Settings settings)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        return definition is { CastAnimationOverrideSeconds: > 0.0 }
+            || (double.IsFinite(settings.CastAnimationDelaySeconds) && settings.CastAnimationDelaySeconds > 0.0)
+            || definition is { LearnedCastWindupSeconds: > 0.0 };
+    }
+
+    public static double ResolveEffectiveCastWindup(BuffDefinition? definition, Settings settings)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        double raw;
+        if (definition is { CastAnimationOverrideSeconds: > 0.0 })
+            raw = definition.CastAnimationOverrideSeconds;
+        else if (double.IsFinite(settings.CastAnimationDelaySeconds) && settings.CastAnimationDelaySeconds > 0.0)
+            raw = settings.CastAnimationDelaySeconds;
+        else if (definition is { LearnedCastWindupSeconds: > 0.0 })
+            raw = definition.LearnedCastWindupSeconds;
+        else
+            raw = BuffCooldownTracker.DefaultCastWindupBridgeSeconds;
+
+        return Math.Clamp(raw, BuffCooldownTracker.MinCastWindupBridgeSeconds, BuffCooldownTracker.MaxCastWindupBridgeSeconds);
+    }
+
     public (bool Active, string Message) StartOrToggleCastSequence(
         BuffCategory? category,
         double now,
@@ -167,7 +191,8 @@ public sealed class BuffQueueEngine
         BuffCooldownTracker? cooldowns = null,
         BuffDefinition? definition = null,
         ResolvedBuffActionMeta? meta = null,
-        bool alreadyLanded = false)
+        bool alreadyLanded = false,
+        bool recordWindupBridge = true)
     {
         ArgumentNullException.ThrowIfNull(settings);
         if (!_castSequenceActive
@@ -185,6 +210,7 @@ public sealed class BuffQueueEngine
 
         if (alreadyLanded)
         {
+            cooldowns?.ClearCastWindupBridge(buffId);
             double effectiveAnim = ResolveEffectiveAnimationDelay(definition, settings);
             double castStartMono = double.IsFinite(attemptStartedAt) ? Math.Min(now, attemptStartedAt) : now;
             if (effectiveAnim > 0.0 || settings.GlobalCooldownFloorSeconds > 0.0)
@@ -204,6 +230,21 @@ public sealed class BuffQueueEngine
             meta,
             settings.CastAnimationDelaySeconds,
             settings.GlobalCooldownFloorSeconds);
+
+        if (recordWindupBridge && cooldowns is not null)
+        {
+            double effectiveWindup = ResolveEffectiveCastWindup(definition, settings);
+            bool allowServerGcdRelease = !HasExplicitOrLearnedCastWindup(definition, settings);
+            uint[] bridgeTimers = BuffCooldownTracker.MergeTimerPropIds(meta?.CooldownTimerPropIds, definition?.LearnedTimerPropIds);
+            cooldowns.RecordCastWindupBridge(
+                buffId,
+                now,
+                effectiveWindup,
+                bridgeTimers,
+                allowServerGcdRelease: allowServerGcdRelease,
+                castStartMono: attemptStartedAt);
+        }
+
         return true;
     }
 
@@ -656,9 +697,9 @@ public sealed class BuffQueueEngine
                         _lastMatchedRemaining[def.Id] = remSeconds.Value;
                 }
 
-                // Auto-confirm active CastSequence retry target if DH/server state confirms acceptance:
-                // (a) buff landed/refreshed, (b) server casting/progress bar active, (c) server GCD jumped,
-                // or (d) buff's personal cooldown timer became active (> 0.05s).
+                // Auto-confirm active CastSequence retry target ONLY on genuine server/engine acceptance:
+                // (a) buff landed/refreshed, (b) server casting/progress bar active,
+                // (d) post-attempt hydrated server GCD jumped or buff's personal/learned cooldown timer became active (> 0.05s).
                 if (_castSequenceActive
                     && !suppressActive
                     && !string.IsNullOrWhiteSpace(_activeSequenceBuffId)
@@ -667,30 +708,52 @@ public sealed class BuffQueueEngine
                     bool landedNow = HasSequenceAttemptLanded(hasMatch, isPermanent, remSeconds);
                     if (landedNow)
                     {
-                        ConfirmSequenceAttemptClicked(def.Id, now, settings, cooldowns, def, meta, alreadyLanded: true);
+                        ConfirmSequenceAttemptClicked(def.Id, now, settings, cooldowns, def, meta, alreadyLanded: true, recordWindupBridge: false);
+                    }
+                    else if (cooldowns.IsActivelyCasting(now))
+                    {
+                        ConfirmSequenceAttemptClicked(def.Id, now, settings, cooldowns, def, meta, alreadyLanded: false, recordWindupBridge: true);
                     }
                     else
                     {
-                        bool serverConfirmed = cooldowns.IsActivelyCasting(now)
-                            || cooldowns.HasActiveServerGcdJump(_activeSequencePreAttemptSpellGcdExpiry, _activeSequencePreAttemptActionGcdExpiry, now);
-                        if (!serverConfirmed)
+                        bool confirmedByServerGcd = false;
+                        bool confirmedByPersonalTimer = false;
+                        bool hasPostAttemptGlobalHydration = double.IsFinite(_activeSequenceLastAttemptAt)
+                            && double.IsFinite(cooldowns.LastGlobalHydratedSampleMono)
+                            && cooldowns.LastGlobalHydratedSampleMono > _activeSequenceLastAttemptAt;
+                        if (hasPostAttemptGlobalHydration
+                            && cooldowns.HasActiveServerGcdJump(_activeSequencePreAttemptSpellGcdExpiry, _activeSequencePreAttemptActionGcdExpiry, now))
+                        {
+                            confirmedByServerGcd = true;
+                        }
+
+                        if (!confirmedByServerGcd
+                            && double.IsFinite(_activeSequenceLastAttemptAt)
+                            && double.IsFinite(cooldowns.LastHydratedServerSampleMono)
+                            && cooldowns.LastHydratedServerSampleMono > _activeSequenceLastAttemptAt)
                         {
                             cooldowns.EvaluateReadiness(def, meta, currentSelfSp, now, out double probeCdRem, out _, out _, out _);
                             if (probeCdRem > BuffCooldownTracker.ServerCooldownEpsilonSeconds)
-                                serverConfirmed = true;
+                                confirmedByPersonalTimer = true;
                         }
 
-                        if (serverConfirmed)
+                        if (confirmedByServerGcd || confirmedByPersonalTimer)
                         {
-                            ConfirmSequenceAttemptClicked(def.Id, now, settings, cooldowns, def, meta, alreadyLanded: false);
+                            // For unlearned casts where shared server GCD is already active, hand off directly to server GCD;
+                            // for off-GCD personal-timer abilities OR learned slow casts, keep the windup bridge active until buff lands or windup elapses!
+                            bool armBridge = !confirmedByServerGcd || HasExplicitOrLearnedCastWindup(def, settings);
+                            ConfirmSequenceAttemptClicked(def.Id, now, settings, cooldowns, def, meta, alreadyLanded: false, recordWindupBridge: armBridge);
                         }
                     }
                 }
 
-                // Clear PendingCast immediately if the buff just landed or refreshed.
-                if (cooldowns.GetPendingCastRemaining(def.Id, now) > 0.0 && HasBuffLanded(def.Id, hasMatch, isPermanent, remSeconds))
+                // Clear PendingCast and post-confirm cast-windup bridge immediately if the buff just landed or refreshed.
+                bool hasPendingOrBridge = cooldowns.GetPendingCastRemaining(def.Id, now) > 0.0
+                    || cooldowns.IsCastWindupBridgeActiveFor(def.Id, now);
+                if (hasPendingOrBridge && HasBuffLanded(def.Id, hasMatch, isPermanent, remSeconds))
                 {
                     cooldowns.ClearPendingCast(def.Id);
+                    cooldowns.ClearCastWindupBridge(def.Id);
                     cooldowns.ConfirmSpeculativeCooldown(def.Id);
                     _pendingBaselineRemaining.Remove(def.Id);
                 }

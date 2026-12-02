@@ -1248,15 +1248,55 @@ internal sealed class Dh5BuffBotUi : IDisposable
         {
             _engine.ClearAllSnoozes();
         }
-        ImGui.SameLine(0f, 12f);
-        if (snapshot.CharacterHasExtend)
+        bool isRecording = _engine.IsRecordingBuffRoutine;
+        int recordedCount = _engine.RecordedBuffCountThisSession;
+        string recordBtnLabel = isRecording
+            ? string.Create(CultureInfo.InvariantCulture, $"Stop Recording ({recordedCount})")
+            : "Record My Buffs";
+        string recordCanonicalLabel = DynamicTextFitter.CanonicalizeDigits(recordBtnLabel);
+        float pad2 = ImGui.GetStyle().FramePadding.X * 2f + 10f;
+        float desiredRecordBtnW = Math.Max(
+            ImGui.CalcTextSize("Stop Recording (88)").X + pad2,
+            ImGui.CalcTextSize(recordCanonicalLabel).X + pad2);
+        if (ImGui.GetContentRegionAvail().X >= desiredRecordBtnW + 8f)
+            ImGui.SameLine(0f, 8f);
+        float recordBtnW = Math.Min(desiredRecordBtnW, Math.Max(120f, ImGui.GetContentRegionAvail().X));
+        int pushedRecordColors = 0;
+        try
         {
-            ImGui.TextColored(ArgbToVec4(_palette.ActiveAccentArgb), "Extend Feat: Detected");
+            if (isRecording)
+            {
+                ImGui.PushStyleColor(ImGuiCol.Button, ArgbToVec4(_palette.EssentialAccentArgb));
+                pushedRecordColors++;
+                ImGui.PushStyleColor(ImGuiCol.ButtonHovered, ArgbToVec4(_palette.PrimaryArgb));
+                pushedRecordColors++;
+                ImGui.PushStyleColor(ImGuiCol.ButtonActive, ArgbToVec4(_palette.EssentialAccentArgb));
+                pushedRecordColors++;
+                ImGui.PushStyleColor(ImGuiCol.Text, ArgbToVec4(_palette.SurfaceBaseArgb));
+                pushedRecordColors++;
+            }
+
+            if (ImGui.Button(recordBtnLabel, new Vector2(recordBtnW, 0f)))
+                _ = _engine.ToggleRecordBuffRoutine();
         }
-        else
+        finally
         {
-            ImGui.TextColored(ArgbToVec4(_palette.TextMutedArgb), "Extend Feat: Not Trained");
+            if (pushedRecordColors > 0)
+                ImGui.PopStyleColor(pushedRecordColors);
         }
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.SetTooltip(isRecording
+                ? "Recording active: cast your buffs normally on your hotbars to auto-add them and learn their effects, cooldown timers, and cast windups.\nClick to stop (or run /bb record off). Auto-stops after 5m inactivity."
+                : "Record My Buffs (/bb record): cast your buffs normally on your hotbars and Buff Bot will automatically add them (Core vs Pre-Fight <=60s) and learn their effect IDs, cooldown timers, and cast windups.");
+        }
+        string extendLabel = snapshot.CharacterHasExtend ? "Extend Feat: Detected" : "Extend Feat: Not Trained";
+        float extendLabelW = ImGui.CalcTextSize(extendLabel).X;
+        if (ImGui.GetContentRegionAvail().X >= extendLabelW + 12f)
+            ImGui.SameLine(0f, 12f);
+        ImGui.TextColored(
+            ArgbToVec4(snapshot.CharacterHasExtend ? _palette.ActiveAccentArgb : _palette.TextMutedArgb),
+            extendLabel);
 
         ImGui.Spacing();
 
@@ -1326,12 +1366,31 @@ internal sealed class Dh5BuffBotUi : IDisposable
                 ImGui.SameLine(0f, 6f);
                 var (badgeText, badgeColor) = FormatLiveStatusBadge(def, status);
                 ImGui.TextColored(badgeColor, badgeText);
+                int learnedTimerCount = def.LearnedTimerPropIds?.Length ?? 0;
+                if (ImGui.IsItemHovered() && (learnedTimerCount > 0 || def.LearnedCastWindupSeconds > 0.0))
+                {
+                    string readinessTip = learnedTimerCount > 0 && def.LearnedCastWindupSeconds > 0.0
+                        ? string.Create(CultureInfo.InvariantCulture, $"Learned timers: {learnedTimerCount} | Learned cast windup: {def.LearnedCastWindupSeconds:0.00}s")
+                        : (learnedTimerCount > 0
+                            ? string.Create(CultureInfo.InvariantCulture, $"Learned cooldown timers: {learnedTimerCount}")
+                            : string.Create(CultureInfo.InvariantCulture, $"Learned cast windup: {def.LearnedCastWindupSeconds:0.00}s"));
+                    ImGui.SetTooltip(readinessTip);
+                }
 
                 ImGui.SameLine(0f, 8f);
                 ImGui.Text(def.DisplayName);
 
                 ImGui.SameLine(0f, 8f);
                 ImGui.TextColored(ArgbToVec4(_palette.TextMutedArgb), $"[{def.FormatCastSource()}]");
+                if (ImGui.IsItemHovered() && (learnedTimerCount > 0 || def.LearnedCastWindupSeconds > 0.0))
+                {
+                    string sourceTip = learnedTimerCount > 0 && def.LearnedCastWindupSeconds > 0.0
+                        ? string.Create(CultureInfo.InvariantCulture, $"{def.FormatCastSource()}\nLearned cooldown timers: {learnedTimerCount}\nLearned cast windup: {def.LearnedCastWindupSeconds:0.00}s")
+                        : (learnedTimerCount > 0
+                            ? string.Create(CultureInfo.InvariantCulture, $"{def.FormatCastSource()}\nLearned cooldown timers: {learnedTimerCount}")
+                            : string.Create(CultureInfo.InvariantCulture, $"{def.FormatCastSource()}\nLearned cast windup: {def.LearnedCastWindupSeconds:0.00}s"));
+                    ImGui.SetTooltip(sourceTip);
+                }
 
                 var style = ImGui.GetStyle();
                 float framePad2 = style.FramePadding.X * 2f;
@@ -2099,6 +2158,7 @@ internal sealed class Dh5BuffBotUi : IDisposable
         ImGui.BulletText("/bb castall [core|opt|prep]  — Start/toggle paced Cast All (unified or by category)");
         ImGui.BulletText("/bb single [on|off]          — Toggle single-button sequential Cast All mode (default ON)");
         ImGui.BulletText("/bb stop                     — Stop an active Cast All sequence immediately");
+        ImGui.BulletText("/bb record [on|off]          — Toggle 'Record My Buffs' learning mode (alias: /bb learn)");
         ImGui.BulletText("/bb extend <buff|index> <on|off|std> — Set per-buff Extend metamagic (requires Extend feat)");
         ImGui.BulletText("/bb retry <0.25-2.0>         — Set Cast All retry interval (seconds)");
         ImGui.BulletText("/bb delay <0.0-4.0>          — Set global Cast Animation Delay (seconds)");

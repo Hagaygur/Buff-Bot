@@ -25,6 +25,8 @@ internal static class ContractSnapshot
             compatibility["cast-readiness." + readiness] = (int)readiness;
         foreach (var extendMode in Enum.GetValues<BuffExtendMode>())
             compatibility["extend-mode." + extendMode] = (int)extendMode;
+        compatibility["buff-definition.LearnedTimerPropIds"] = typeof(BuffDefinition).GetProperty(nameof(BuffDefinition.LearnedTimerPropIds))!.PropertyType.ToString();
+        compatibility["buff-definition.LearnedCastWindupSeconds"] = typeof(BuffDefinition).GetProperty(nameof(BuffDefinition.LearnedCastWindupSeconds))!.PropertyType.ToString();
 
         var settings = new Settings();
         var engine = new BuffQueueEngine();
@@ -81,6 +83,11 @@ internal static class ContractSnapshot
             ["settings.max-buffs"] = Settings.MaxBuffCount,
             ["hotkey.unified-default"] = settings.CastNextUnifiedHotkey.Format(),
             ["global-gate.progress-bar-safety-cap-seconds"] = BuffCooldownTracker.ProgressBarSafetyCapSeconds,
+            ["global-gate.default-cast-windup-bridge-seconds"] = BuffCooldownTracker.DefaultCastWindupBridgeSeconds,
+            ["global-gate.min-cast-windup-bridge-seconds"] = BuffCooldownTracker.MinCastWindupBridgeSeconds,
+            ["global-gate.max-cast-windup-bridge-seconds"] = BuffCooldownTracker.MaxCastWindupBridgeSeconds,
+            ["buff-definition.max-learned-timers"] = BuffDefinition.MaxLearnedTimerPropIds,
+            ["cast-windup.default-effective-seconds"] = BuffQueueEngine.ResolveEffectiveCastWindup(buffs[0], settings),
             ["cast-sequence.stall-timeout-seconds"] = BuffQueueEngine.CastSequenceStallTimeoutSeconds,
             ["theme.palette-count"] = UiThemePalette.All.Length,
             ["category.essential-label"] = BuffCategory.Essential.DisplayName(),
