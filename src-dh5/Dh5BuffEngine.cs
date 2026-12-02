@@ -21,6 +21,7 @@ internal sealed class Dh5BuffEngine : IDisposable
     // Exact DDO .dat PropertyIDs
     internal const uint WeenieNamePropertyId = 0x0000011Cu;
     internal const uint EffectNamePropertyId = 0x1000048Du;
+    internal const uint EffectDurationPropertyId = 0x10000907u;
     internal const uint EffectIsHarmfulPropertyId = 0x10000A49u;
     internal const uint DeathLifeStatePropertyId = 0x10000E0Cu;
     internal const uint DeathSoulStoneIdPropertyId = 0x10001868u;
@@ -87,10 +88,10 @@ internal sealed class Dh5BuffEngine : IDisposable
     private const double StartSequenceInputGuardSeconds = 0.25;
     private const double DispatchInputGuardSeconds = 0.20;
     private const int VkEscape = 0x1B;
-    private const double HotbarMapRefreshIntervalSeconds = 2.0;
     private const double EffectLearningWindowSeconds = 3.0;
     private const double ErrorLogCooldownSeconds = 30.0;
     private const int MaxMetadataCacheEntries = 2048;
+    private const int MaxEffectWeenieCacheEntries = 1024;
     private const int MaxEffectDialogCacheEntries = 512;
     private const int MaxErrorCooldownEntries = 64;
     private const int MaxPendingLearnEntries = 16;
@@ -118,7 +119,8 @@ internal sealed class Dh5BuffEngine : IDisposable
         bool IsToggle,
         bool IsHarmful,
         int? TargetType,
-        bool? SupportsExtend = null);
+        bool? SupportsExtend = null,
+        bool MetadataReadFailed = false);
 
     internal sealed record BuildAbilityEntry(
         BuildAbilityCategory Category,
@@ -153,6 +155,17 @@ internal sealed class Dh5BuffEngine : IDisposable
 
     private sealed record EffectDialogInfo(uint SpellDid, uint SourceDid);
 
+    private sealed record CachedEffectStaticInfo(
+        string Name,
+        bool IsHarmful,
+        bool IsGuildBuff,
+        double? WeenieDurationSeconds);
+
+    private sealed record LiveEffectState(
+        ActiveBuffObservation Observation,
+        double? SampledRemainingSeconds,
+        double SampledAtMono);
+
     private sealed record EffectDurationHint(double RemainingSeconds, double OriginalDuration, bool IsPaused, double UpdatedAtMono);
 
     private sealed record PendingLearnCast(string BuffId, double DispatchedAt, ActiveBuffObservation[] BaselineEffects);
@@ -175,9 +188,10 @@ internal sealed class Dh5BuffEngine : IDisposable
         int? SelfSpellPoints,
         double ServerTimestamp,
         bool SelfHydrationSucceeded,
-        Dictionary<uint, double>? SelfCooldownExpiries,
+        Dictionary<uint, ServerTimerObservation>? SelfCooldownObservations,
         Dictionary<uint, int?>? SelfChargeObservations,
         ActiveBuffObservation[]? ActiveEffects,
+        bool EffectsSeededOk = false,
         double ServerSpellGcdExpiry = 0.0,
         double ServerActionGcdExpiry = 0.0,
         int? SpellCastStage = null,
@@ -189,14 +203,15 @@ internal sealed class Dh5BuffEngine : IDisposable
     private readonly IDdoEventProvider _events;
     private readonly SettingsStore _store;
     private readonly BuffQueueEngine _queue = new();
-    private readonly BuffCooldownTracker _cooldowns = new();
+    private readonly BuffCooldownTracker _cooldowns = new() { RequireHydratedTimers = true };
     private readonly HotkeyMatcher _hotkeys = new();
     private readonly ConcurrentDictionary<uint, ResolvedActionMetadata> _actionMetaCache = new();
+    private readonly ConcurrentDictionary<int, CachedEffectStaticInfo> _effectStaticCache = new();
     private readonly ConcurrentDictionary<int, EffectDialogInfo> _effectDialogByEffectId = new();
     private readonly ConcurrentDictionary<int, EffectDialogInfo> _effectDialogByDid = new();
     private readonly ConcurrentDictionary<int, EffectDurationHint> _effectDurationHints = new();
     private readonly ConcurrentDictionary<string, long> _errorLogTimestamps = new(StringComparer.Ordinal);
-    private readonly Dictionary<int, ActiveBuffObservation> _liveEffectsById = new();
+    private readonly Dictionary<int, LiveEffectState> _liveEffectsById = new();
     private readonly List<PendingLearnCast> _pendingLearnCasts = new();
     private readonly object _gate = new();
     private readonly object _diskLock = new();
@@ -216,12 +231,14 @@ internal sealed class Dh5BuffEngine : IDisposable
     private string? _activeCharacterKey;
     private ulong? _activeProfileCharacterId;
     private ulong? _character;
+    private ulong? _effectsSeededForCharId;
     private bool _inTown;
     private bool _isDead;
     private int? _selfSpellPoints;
     private bool _selfEntityHasExtend;
     private bool _buildHasExtend;
     private int _buildExtendDirty = 1;
+    private int _hotbarMapDirty = 1;
     private int _hotbarHasExtend;
     private volatile bool _characterHasExtend;
     private bool _progressBarActive;
@@ -236,7 +253,6 @@ internal sealed class Dh5BuffEngine : IDisposable
     private PendingSave? _pendingSave;
     private string _lastActionMessage = "Ready";
     private double _lastEssentialExpireSoundAt = double.NegativeInfinity;
-    private double _lastHotbarMapRefreshAt = double.NegativeInfinity;
     private long _clockOffsetBits;
     private int _settingsRevision;
     private int _sessionEpoch;
@@ -756,6 +772,7 @@ internal sealed class Dh5BuffEngine : IDisposable
             }
 
             _ = _data.SetHotbarShortcut(slot.Bar, slot.Slot, slot.ShortcutType, slot.ReferenceDid, newOn, newOff);
+            Volatile.Write(ref _hotbarMapDirty, 1);
 
             lock (_gate)
             {
@@ -898,26 +915,6 @@ internal sealed class Dh5BuffEngine : IDisposable
         _expectedDispatchUntil = double.NegativeInfinity;
     }
 
-    private bool IsUserMovingOrAttacking()
-    {
-        try
-        {
-            return _data.RunningForward
-                || _data.WalkingForward
-                || _data.RunningBackward
-                || _data.WalkingBackward
-                || _data.TurnLeft
-                || _data.TurnRight
-                || _data.StrafeLeft
-                || _data.StrafeRight
-                || _data.IsHeldAttack();
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
     private bool HardStopOnUserActionLocked(double now)
     {
         if (!_queue.IsCastSequenceActive || !_settings.StopCastAllOnUserAction)
@@ -949,7 +946,7 @@ internal sealed class Dh5BuffEngine : IDisposable
         targetDef = nextItem.Status.Definition;
         targetMeta = BuildResolvedBuffMeta(targetDef);
         selfId = _character ?? SafeGetCurrentCharacterId() ?? 0ul;
-        baselineEffects = SnapshotLiveEffectsLocked();
+        baselineEffects = SnapshotLiveEffectsLocked(now);
     }
 
     // Do-Not-Drop-Clicks rule: during CastSequence, invoking Buff X does NOT mark PendingCast or advance yet;
@@ -960,13 +957,6 @@ internal sealed class Dh5BuffEngine : IDisposable
         ulong selfId,
         ActiveBuffObservation[] baselineEffects)
     {
-        // Hard-stop check strictly right before every InvokeHotbar/InvokeAction call!
-        if (ReadSettingsSnapshot().StopCastAllOnUserAction && IsUserMovingOrAttacking())
-        {
-            CancelCastAll("Cast sequence stopped (user action)");
-            return (false, "Cast sequence stopped (user action)");
-        }
-
         uint resolvedDid = def.ActionDid > 0 ? def.ActionDid : (meta?.ResolvedActionDid ?? 0u);
         lock (_gate)
         {
@@ -1241,7 +1231,7 @@ internal sealed class Dh5BuffEngine : IDisposable
                 targetMeta = BuildResolvedBuffMeta(targetDef);
                 selfId = _character ?? SafeGetCurrentCharacterId() ?? 0ul;
                 graceSeconds = _settings.PendingCastGraceSeconds;
-                baselineEffects = SnapshotLiveEffectsLocked();
+                baselineEffects = SnapshotLiveEffectsLocked(now);
             }
         }
 
@@ -1259,11 +1249,33 @@ internal sealed class Dh5BuffEngine : IDisposable
         if (string.IsNullOrWhiteSpace(buffId))
             return (false, "No buff specified.");
 
+        bool needsHotbarRefresh = false;
+        lock (_gate)
+        {
+            if (_disposed)
+                return (false, "Plugin disposed.");
+
+            for (int i = 0; i < _settings.Buffs.Length; i++)
+            {
+                if (string.Equals(_settings.Buffs[i].Id, buffId, StringComparison.OrdinalIgnoreCase))
+                {
+                    needsHotbarRefresh = _settings.Buffs[i].IsHotbar && Volatile.Read(ref _hotbarDidMap).Count == 0;
+                    break;
+                }
+            }
+        }
+
+        if (needsHotbarRefresh)
+        {
+            RefreshHotbarDidMap();
+        }
+
         BuffDefinition? targetDef = null;
         ResolvedBuffActionMeta? targetMeta = null;
         ulong selfId = 0;
         double graceSeconds = Settings.DefaultPendingCastGraceSeconds;
         ActiveBuffObservation[] baselineEffects = Array.Empty<ActiveBuffObservation>();
+        string? refusalMessage = null;
 
         lock (_gate)
         {
@@ -1285,13 +1297,57 @@ internal sealed class Dh5BuffEngine : IDisposable
             if (!targetDef.IsCastConfigured)
                 return (false, $"'{targetDef.DisplayName}' has no cast source bound.");
 
+            double now = CurrentNow;
             targetMeta = BuildResolvedBuffMeta(targetDef);
-            selfId = _character ?? SafeGetCurrentCharacterId() ?? 0ul;
-            graceSeconds = _settings.PendingCastGraceSeconds;
-            baselineEffects = SnapshotLiveEffectsLocked();
+
+            if (_settings.RespectGlobalCooldownOnSingleCast || _cooldowns.IsActivelyCasting(now))
+            {
+                var gate = _cooldowns.EvaluateGlobalCastGate(now);
+                if (!gate.CanCastNow)
+                {
+                    refusalMessage = $"Waiting on {gate.Reason}";
+                }
+            }
+
+            if (refusalMessage is null)
+            {
+                var readiness = _cooldowns.EvaluateReadiness(
+                    targetDef,
+                    targetMeta,
+                    _selfSpellPoints,
+                    now,
+                    out double cdRem,
+                    out _,
+                    out _,
+                    out double pendingRem);
+
+                refusalMessage = readiness switch
+                {
+                    CastReadinessKind.OnCooldown => string.Create(CultureInfo.InvariantCulture, $"'{targetDef.DisplayName}' is on cooldown ({cdRem:0.0}s)."),
+                    CastReadinessKind.CooldownUnreadable => $"'{targetDef.DisplayName}' cooldown is unreadable (waiting for server data).",
+                    CastReadinessKind.NoCharges => $"'{targetDef.DisplayName}' has no charges remaining.",
+                    CastReadinessKind.LowSpellPoints => $"'{targetDef.DisplayName}' requires more Spell Points.",
+                    CastReadinessKind.PendingCast => string.Create(CultureInfo.InvariantCulture, $"'{targetDef.DisplayName}' is already casting ({pendingRem:0.0}s)."),
+                    CastReadinessKind.Unconfigured => $"'{targetDef.DisplayName}' has no cast source bound.",
+                    _ => null
+                };
+            }
+
+            if (refusalMessage is null)
+            {
+                selfId = _character ?? SafeGetCurrentCharacterId() ?? 0ul;
+                graceSeconds = _settings.PendingCastGraceSeconds;
+                baselineEffects = SnapshotLiveEffectsLocked(now);
+            }
         }
 
-        return ExecuteSingleSelfCast(targetDef, targetMeta, selfId, graceSeconds, baselineEffects);
+        if (refusalMessage is not null)
+        {
+            SetLastActionMessage(refusalMessage);
+            return (false, refusalMessage);
+        }
+
+        return ExecuteSingleSelfCast(targetDef!, targetMeta, selfId, graceSeconds, baselineEffects);
     }
 
     private (bool Casted, string Message) ExecuteSingleSelfCast(
@@ -1420,24 +1476,36 @@ internal sealed class Dh5BuffEngine : IDisposable
         if (_disposed)
             return;
 
-        double now = CurrentNow;
         Settings settingsSnapshot;
         ulong? prevCharId;
+        ulong? seededForCharId;
         lock (_gate)
         {
             if (_disposed)
                 return;
             settingsSnapshot = _settings;
             prevCharId = _character;
+            seededForCharId = _effectsSeededForCharId;
         }
 
-        if (now - _lastHotbarMapRefreshAt >= HotbarMapRefreshIntervalSeconds)
+        bool hasConfiguredHotbarBuff = false;
+        for (int i = 0; i < settingsSnapshot.Buffs.Length; i++)
+        {
+            if (settingsSnapshot.Buffs[i] is { IsHotbar: true })
+            {
+                hasConfiguredHotbarBuff = true;
+                break;
+            }
+        }
+
+        if (Interlocked.Exchange(ref _hotbarMapDirty, 0) != 0
+            || (hasConfiguredHotbarBuff && Volatile.Read(ref _hotbarDidMap).Count == 0))
         {
             RefreshHotbarDidMap();
         }
 
         // Batched 2-wave async scan strictly OUTSIDE lock(_gate)!
-        WorldSnapshot world = await CollectWorldSnapshotAsync(settingsSnapshot, prevCharId).ConfigureAwait(false);
+        WorldSnapshot world = await CollectWorldSnapshotAsync(settingsSnapshot, prevCharId, seededForCharId).ConfigureAwait(false);
 
         bool hasValidCharId = world.CharacterId is > 0 and < ulong.MaxValue;
         string? targetCharKey = hasValidCharId
@@ -1483,6 +1551,7 @@ internal sealed class Dh5BuffEngine : IDisposable
 
         if (characterChanged && hasValidCharId)
         {
+            Volatile.Write(ref _hotbarMapDirty, 0);
             RefreshHotbarDidMap();
         }
 
@@ -1492,7 +1561,6 @@ internal sealed class Dh5BuffEngine : IDisposable
         ulong seqSelfId = 0;
         ActiveBuffObservation[] seqBaseline = Array.Empty<ActiveBuffObservation>();
         string? seqCompletionMsg = null;
-        bool userMovingOrAttacking = IsUserMovingOrAttacking();
 
         lock (_gate)
         {
@@ -1502,6 +1570,7 @@ internal sealed class Dh5BuffEngine : IDisposable
             if (shouldFallbackToShared)
             {
                 _activeProfileCharacterId = null;
+                _effectsSeededForCharId = null;
                 _selfEntityHasExtend = false;
                 _buildHasExtend = false;
                 Volatile.Write(ref _buildExtendDirty, 1);
@@ -1524,6 +1593,7 @@ internal sealed class Dh5BuffEngine : IDisposable
                 ApplyLoadedCharacterProfileLocked(targetCharKey, loadedCharSettings);
                 if (characterChanged)
                 {
+                    _effectsSeededForCharId = null;
                     _selfEntityHasExtend = false;
                     _buildHasExtend = false;
                     _progressBarActive = false;
@@ -1538,8 +1608,11 @@ internal sealed class Dh5BuffEngine : IDisposable
             }
             else if (characterChanged)
             {
+                _effectsSeededForCharId = null;
                 _selfEntityHasExtend = false;
                 _buildHasExtend = false;
+                _liveEffectsById.Clear();
+                _pendingLearnCasts.Clear();
             }
 
             _character = hasValidCharId ? world.CharacterId : null;
@@ -1554,21 +1627,29 @@ internal sealed class Dh5BuffEngine : IDisposable
             UpdateCharacterHasExtendLocked();
 
             double applyNow = CurrentNow;
-            if (world.ActiveEffects is not null)
+            if (hasValidCharId && world.EffectsSeededOk && world.ActiveEffects is not null)
             {
-                _liveEffectsById.Clear();
+                _effectsSeededForCharId = world.CharacterId;
                 for (int i = 0; i < world.ActiveEffects.Length; i++)
                 {
                     var eff = world.ActiveEffects[i];
-                    _liveEffectsById[eff.EffectId] = eff;
+                    // Merge 1-shot seed without clobbering newer event entries already received!
+                    if (!_liveEffectsById.ContainsKey(eff.EffectId))
+                    {
+                        _liveEffectsById[eff.EffectId] = new LiveEffectState(eff, eff.RemainingSeconds, applyNow);
+                    }
                 }
 
-                TryAutoLearnFromSnapshotLocked(world.ActiveEffects, applyNow);
+                TryAutoLearnFromSnapshotLocked(SnapshotLiveEffectsLocked(applyNow), applyNow);
+            }
+            else
+            {
+                PrunePendingLearnCastsLocked(applyNow);
             }
 
-            _cooldowns.UpdateServerSnapshot(
+            _cooldowns.UpdateServerTimerObservations(
                 world.ServerTimestamp,
-                world.SelfCooldownExpiries,
+                world.SelfCooldownObservations,
                 world.SelfChargeObservations,
                 world.SelfHydrationSucceeded,
                 applyNow);
@@ -1582,38 +1663,31 @@ internal sealed class Dh5BuffEngine : IDisposable
                 IsProgressBarActiveLocked(applyNow),
                 applyNow);
 
-            if (userMovingOrAttacking && HardStopOnUserActionLocked(applyNow))
+            double prevExpiredAt = _hudSnapshot.EssentialNewlyExpiredAt;
+            EvaluateLocked(applyNow);
+
+            StepCastSequenceLocked(
+                applyNow,
+                out seqDef,
+                out seqMeta,
+                out seqSelfId,
+                out seqBaseline,
+                out seqCompletionMsg);
+            if (seqCompletionMsg is not null)
             {
-                seqCompletionMsg = "Cast sequence stopped (user action)";
-            }
-            else
-            {
-                double prevExpiredAt = _hudSnapshot.EssentialNewlyExpiredAt;
                 EvaluateLocked(applyNow);
+            }
+            SyncTickCadenceLocked();
 
-                StepCastSequenceLocked(
-                    applyNow,
-                    out seqDef,
-                    out seqMeta,
-                    out seqSelfId,
-                    out seqBaseline,
-                    out seqCompletionMsg);
-                if (seqCompletionMsg is not null)
-                {
-                    EvaluateLocked(applyNow);
-                }
-                SyncTickCadenceLocked();
-
-                if (_settings.SoundOnEssentialExpire
-                    && !_hudSnapshot.SuppressActive
-                    && _hudSnapshot.EssentialMissingCount > 0
-                    && double.IsFinite(_hudSnapshot.EssentialNewlyExpiredAt)
-                    && _hudSnapshot.EssentialNewlyExpiredAt > prevExpiredAt
-                    && applyNow - _lastEssentialExpireSoundAt >= 2.0)
-                {
-                    _lastEssentialExpireSoundAt = applyNow;
-                    playExpireChime = true;
-                }
+            if (_settings.SoundOnEssentialExpire
+                && !_hudSnapshot.SuppressActive
+                && _hudSnapshot.EssentialMissingCount > 0
+                && double.IsFinite(_hudSnapshot.EssentialNewlyExpiredAt)
+                && _hudSnapshot.EssentialNewlyExpiredAt > prevExpiredAt
+                && applyNow - _lastEssentialExpireSoundAt >= 2.0)
+            {
+                _lastEssentialExpireSoundAt = applyNow;
+                playExpireChime = true;
             }
         }
 
@@ -1633,7 +1707,10 @@ internal sealed class Dh5BuffEngine : IDisposable
         }
     }
 
-    private async Task<WorldSnapshot> CollectWorldSnapshotAsync(Settings settingsSnapshot, ulong? expectedCharId)
+    private async Task<WorldSnapshot> CollectWorldSnapshotAsync(
+        Settings settingsSnapshot,
+        ulong? expectedCharId,
+        ulong? seededForCharId)
     {
         // Wave 1: launch InTownAsync + GetCurrentCharacterAsync concurrently BEFORE awaiting!
         Task<bool> inTownTask = SafeInTownAsync();
@@ -1653,14 +1730,15 @@ internal sealed class Dh5BuffEngine : IDisposable
         bool hydrationSucceeded = false;
         bool selfEntityHasExtend = false;
         bool? buildHasExtendRefreshed = null;
-        Dictionary<uint, double>? cooldownExpiries = null;
+        Dictionary<uint, ServerTimerObservation>? cooldownObservations = null;
         Dictionary<uint, int?>? chargeObservations = null;
         double serverSpellGcdExpiry = 0.0;
         double serverActionGcdExpiry = 0.0;
         int? spellCastStage = null;
         int? actionEffectStage = null;
 
-        // Collect all distinct timer & charge prop IDs from configured buffs
+        // Collect all distinct timer & charge prop IDs from ALL cast-configured buffs (enabled OR disabled,
+        // so manual single-row [Cast] also has fresh hydrated timers!).
         var timerPropIds = new HashSet<uint>();
         var chargePropIds = new HashSet<uint>();
         if (settingsSnapshot.Buffs is { Length: > 0 } buffs)
@@ -1668,10 +1746,10 @@ internal sealed class Dh5BuffEngine : IDisposable
             for (int i = 0; i < buffs.Length; i++)
             {
                 var def = buffs[i];
-                if (def is null || !def.Enabled)
+                if (def is null || !def.IsCastConfigured)
                     continue;
                 ResolvedActionMetadata? meta = ResolveMetadataForBuff(def);
-                if (meta is null)
+                if (meta is null || meta.MetadataReadFailed)
                     continue;
 
                 for (int t = 0; t < meta.CooldownTimerPropIds.Length; t++)
@@ -1687,6 +1765,8 @@ internal sealed class Dh5BuffEngine : IDisposable
 
         bool needBuildExtend = charId is > 0 and < ulong.MaxValue
             && (Volatile.Read(ref _buildExtendDirty) != 0 || expectedCharId != charId);
+
+        double serverTimestamp = 0.0;
 
         // Wave 2: single me.UpdateProperties(selfHydrationIds) concurrently with GetCurrentCharacterNameAsync and build Extend scan when needed!
         if (me is not null && !SafeIsDeleted(me))
@@ -1728,6 +1808,8 @@ internal sealed class Dh5BuffEngine : IDisposable
             if (nameTask is not null && !string.IsNullOrWhiteSpace(nameTask.Result))
                 selfName = nameTask.Result;
 
+            serverTimestamp = SafeGetServerTimestamp();
+
             // Re-check !me.IsDeleted strictly AFTER awaiting Wave 2!
             if (!SafeIsDeleted(me))
             {
@@ -1738,21 +1820,28 @@ internal sealed class Dh5BuffEngine : IDisposable
                 selfSp = SafeGetSpellPoints(me);
                 isDead = EvaluateSelfDead(me);
                 selfEntityHasExtend = (TryReadEntityInt32Property(me, FeatMetamagicExtendPropId) ?? 0) > 0;
-                serverSpellGcdExpiry = TryReadEntityDoubleProperty(me, BuffCooldownTracker.SpellGlobalCooldownTimerPropId) ?? 0.0;
-                serverActionGcdExpiry = TryReadEntityDoubleProperty(me, BuffCooldownTracker.ActionGlobalCooldownTimerPropId) ?? 0.0;
+                serverSpellGcdExpiry = TryReadEntityNumericProperty(me, BuffCooldownTracker.SpellGlobalCooldownTimerPropId) ?? 0.0;
+                serverActionGcdExpiry = TryReadEntityNumericProperty(me, BuffCooldownTracker.ActionGlobalCooldownTimerPropId) ?? 0.0;
                 spellCastStage = TryReadEntityInt32Property(me, BuffCooldownTracker.SpellCastStagePropId);
                 actionEffectStage = TryReadEntityInt32Property(me, BuffCooldownTracker.ActionCurrentEffectStagePropId);
 
                 if (timerPropIds.Count > 0)
                 {
-                    cooldownExpiries = new Dictionary<uint, double>(timerPropIds.Count);
-                    foreach (uint tid in timerPropIds)
+                    cooldownObservations = new Dictionary<uint, ServerTimerObservation>(timerPropIds.Count);
+                    if (!hydrationSucceeded)
                     {
-                        double? expiry = TryReadEntityDoubleProperty(me, tid);
-                        if (expiry.HasValue && double.IsFinite(expiry.Value) && expiry.Value > 0.0)
-                            cooldownExpiries[tid] = expiry.Value;
-                        else if (hydrationSucceeded)
-                            cooldownExpiries[tid] = 0.0;
+                        foreach (uint tid in timerPropIds)
+                            cooldownObservations[tid] = ServerTimerObservation.ReadFailed("UpdateProperties hydration failed");
+                    }
+                    else if (serverTimestamp <= 0.0)
+                    {
+                        foreach (uint tid in timerPropIds)
+                            cooldownObservations[tid] = ServerTimerObservation.ReadFailed("Server clock unavailable");
+                    }
+                    else
+                    {
+                        foreach (uint tid in timerPropIds)
+                            cooldownObservations[tid] = ReadEntityServerTimerObservation(me, tid);
                     }
                 }
 
@@ -1765,6 +1854,12 @@ internal sealed class Dh5BuffEngine : IDisposable
                     }
                 }
             }
+            else if (timerPropIds.Count > 0)
+            {
+                cooldownObservations = new Dictionary<uint, ServerTimerObservation>(timerPropIds.Count);
+                foreach (uint tid in timerPropIds)
+                    cooldownObservations[tid] = ServerTimerObservation.ReadFailed("Character entity deleted during hydration");
+            }
 
             if (buildExtendTask is not null)
             {
@@ -1772,32 +1867,49 @@ internal sealed class Dh5BuffEngine : IDisposable
                 Volatile.Write(ref _buildExtendDirty, 0);
             }
         }
-        else if (charId is > 0 and < ulong.MaxValue)
+        else
         {
-            Task<string?>? nameTask = string.IsNullOrWhiteSpace(selfName)
-                ? SafeGetCurrentCharacterNameAsync()
-                : null;
-            Task<ICharacter?>? buildExtendTask = needBuildExtend
-                ? SafeGetCharacterBuildDataAsync(charId.Value)
-                : null;
-
-            var wave2Tasks = new List<Task>(2);
-            if (nameTask is not null) wave2Tasks.Add(nameTask);
-            if (buildExtendTask is not null) wave2Tasks.Add(buildExtendTask);
-            if (wave2Tasks.Count > 0)
-                await Task.WhenAll(wave2Tasks).ConfigureAwait(false);
-
-            if (nameTask is not null && !string.IsNullOrWhiteSpace(nameTask.Result))
-                selfName = nameTask.Result;
-            if (buildExtendTask is not null)
+            serverTimestamp = SafeGetServerTimestamp();
+            if (timerPropIds.Count > 0)
             {
-                buildHasExtendRefreshed = EvaluateBuildHasExtend(buildExtendTask.Result, null);
-                Volatile.Write(ref _buildExtendDirty, 0);
+                cooldownObservations = new Dictionary<uint, ServerTimerObservation>(timerPropIds.Count);
+                foreach (uint tid in timerPropIds)
+                    cooldownObservations[tid] = ServerTimerObservation.ReadFailed("Character entity unavailable");
+            }
+
+            if (charId is > 0 and < ulong.MaxValue)
+            {
+                Task<string?>? nameTask = string.IsNullOrWhiteSpace(selfName)
+                    ? SafeGetCurrentCharacterNameAsync()
+                    : null;
+                Task<ICharacter?>? buildExtendTask = needBuildExtend
+                    ? SafeGetCharacterBuildDataAsync(charId.Value)
+                    : null;
+
+                var wave2Tasks = new List<Task>(2);
+                if (nameTask is not null) wave2Tasks.Add(nameTask);
+                if (buildExtendTask is not null) wave2Tasks.Add(buildExtendTask);
+                if (wave2Tasks.Count > 0)
+                    await Task.WhenAll(wave2Tasks).ConfigureAwait(false);
+
+                if (nameTask is not null && !string.IsNullOrWhiteSpace(nameTask.Result))
+                    selfName = nameTask.Result;
+                if (buildExtendTask is not null)
+                {
+                    buildHasExtendRefreshed = EvaluateBuildHasExtend(buildExtendTask.Result, null);
+                    Volatile.Write(ref _buildExtendDirty, 0);
+                }
             }
         }
 
-        double serverTimestamp = SafeGetServerTimestamp();
-        ActiveBuffObservation[]? activeEffects = ReadActiveEffectsFromSdk(serverTimestamp, CurrentNow);
+        // 1-shot GetActiveEffects() seed AT MOST ONCE per character login/attach — NEVER polled on subsequent ticks!
+        ActiveBuffObservation[]? activeEffects = null;
+        bool effectsSeededOk = false;
+        if (charId is > 0 and < ulong.MaxValue && seededForCharId != charId)
+        {
+            activeEffects = ReadActiveEffectsFromSdk(serverTimestamp, CurrentNow);
+            effectsSeededOk = activeEffects is not null;
+        }
 
         return new WorldSnapshot(
             charId,
@@ -1808,9 +1920,10 @@ internal sealed class Dh5BuffEngine : IDisposable
             selfSp,
             serverTimestamp,
             hydrationSucceeded,
-            cooldownExpiries,
+            cooldownObservations,
             chargeObservations,
             activeEffects,
+            effectsSeededOk,
             serverSpellGcdExpiry,
             serverActionGcdExpiry,
             spellCastStage,
@@ -1828,7 +1941,7 @@ internal sealed class Dh5BuffEngine : IDisposable
     private void EvaluateLocked(double now)
     {
         UpdateCharacterHasExtendLocked();
-        var activeEffects = SnapshotLiveEffectsLocked();
+        var activeEffects = SnapshotLiveEffectsLocked(now);
         Dictionary<string, ResolvedBuffActionMeta>? metaByBuffId = null;
 
         if (_settings.Buffs is { Length: > 0 } buffs)
@@ -1863,17 +1976,30 @@ internal sealed class Dh5BuffEngine : IDisposable
 
     private ResolvedBuffActionMeta? BuildResolvedBuffMeta(BuffDefinition def)
     {
-        ResolvedActionMetadata? meta = ResolveMetadataForBuff(def);
-        if (meta is null)
+        if (!def.IsCastConfigured)
             return null;
 
+        uint lookupDid = def.ActionDid;
+        if (lookupDid == 0 && def.IsHotbar)
+        {
+            var map = Volatile.Read(ref _hotbarDidMap);
+            map.TryGetValue((def.Hotbar, def.Slot), out lookupDid);
+            if (lookupDid == 0)
+            {
+                // Empty/unmapped hotbar slot — never treat as Ready!
+                return new ResolvedBuffActionMeta(0u, MetadataReadFailed: true);
+            }
+        }
+
+        ResolvedActionMetadata meta = ResolveActionMetadata(lookupDid);
         return new ResolvedBuffActionMeta(
             meta.ResolvedActionDid,
             meta.CooldownTimerPropIds,
             meta.ChargePropId,
             meta.SpCost,
             meta.BaseCooldownSeconds,
-            meta.SupportsExtend);
+            meta.SupportsExtend,
+            meta.MetadataReadFailed);
     }
 
     private ResolvedActionMetadata? ResolveMetadataForBuff(BuffDefinition def)
@@ -1892,7 +2018,7 @@ internal sealed class Dh5BuffEngine : IDisposable
     {
         if (did == 0)
         {
-            return new ResolvedActionMetadata(0, 0, "", Array.Empty<uint>(), null, 0.0, 0, false, false, false, null);
+            return new ResolvedActionMetadata(0, 0, "", Array.Empty<uint>(), null, 0.0, 0, false, false, false, null, null, MetadataReadFailed: true);
         }
 
         if (_actionMetaCache.TryGetValue(did, out var cached))
@@ -1903,7 +2029,6 @@ internal sealed class Dh5BuffEngine : IDisposable
 
         string resolvedName = "";
         uint resolvedActionDid = 0;
-        var timerIds = new List<uint>(3);
         uint? chargePropId = null;
         double baseCooldownSeconds = 0.0;
         int spCost = 0;
@@ -1915,114 +2040,156 @@ internal sealed class Dh5BuffEngine : IDisposable
         bool hop0PropsLoaded = false;
         bool hadError = false;
 
+        // Timer precedence groups per DH5 Cooldown Spec Section 1:
+        // 1. Item action (0x10001AE9)
+        // 2. Item action's Spell_Master (0x100011CB)
+        // 3. Base's Spell_Master (0x100011CB)
+        // 4. Base weenie itself
+        // 5. Enhancement / feat chain
+        IPropertyCollection? baseProps = null;
+        IPropertyCollection? usageActionProps = null;
+        IPropertyCollection? usageSpellMasterProps = null;
+        IPropertyCollection? baseSpellMasterProps = null;
+        List<IPropertyCollection>? featChainProps = null;
+
         try
         {
-            uint currentDid = did;
-            Span<uint> visited = stackalloc uint[5];
-            int visitedCount = 0;
-            bool followedUsageAction = false;
-            bool followedSpellMaster = false;
-
-            for (int hop = 0; hop < 4 && currentDid != 0; hop++)
+            baseProps = _data.GetWeenieProperties(did);
+            if (baseProps is not null)
             {
-                bool alreadySeen = false;
-                for (int v = 0; v < visitedCount; v++)
+                hop0PropsLoaded = true;
+                var visited = new HashSet<uint> { did };
+
+                void InspectWeenie(uint curDid, IPropertyCollection props, bool fromUsage, bool fromSpellMaster)
                 {
-                    if (visited[v] == currentDid)
+                    if (string.IsNullOrEmpty(resolvedName) && TryExtractWeenieName(props, curDid) is { Length: > 0 } extractedName)
+                        resolvedName = extractedName;
+
+                    int hopSpCost = TryReadPositiveIntWeenieProp(props, SpellSpCostOverridePropertyId)
+                        ?? TryReadPositiveIntWeenieProp(props, ActionSpCostPropertyId)
+                        ?? 0;
+                    if (spCost == 0 && hopSpCost > 0)
+                        spCost = hopSpCost;
+
+                    bool hopActive = TryReadBoolWeenieProp(props, ActionIsActivePropertyId) == true;
+                    bool hopToggle = TryReadBoolWeenieProp(props, ActionIsTogglePropertyId) == true;
+                    bool hopHarmful = TryReadBoolWeenieProp(props, ActionIsHarmfulPropertyId) == true
+                        || TryReadBoolWeenieProp(props, EffectIsHarmfulPropertyId) == true;
+                    if (hopActive) isActive = true;
+                    if (hopToggle) isToggle = true;
+                    if (hopHarmful) isHarmful = true;
+
+                    if (!targetType.HasValue)
                     {
-                        alreadySeen = true;
-                        break;
+                        int? tt = TryReadBitFieldOrIntWeenieProp(props, ActionTargetTypePropertyId);
+                        if (tt.HasValue && tt.Value != 0)
+                            targetType = tt.Value;
+                    }
+
+                    if (!sawExtendSupported
+                        && TryReadBitFieldFlag(props, SpellMetamagicFlagsPropId, MetamagicHelper.MetamagicExtendMask) == true)
+                    {
+                        sawExtendSupported = true;
+                    }
+
+                    double hopCd = 0.0;
+                    hopCd = Math.Max(hopCd, TryReadCooldownDurationWeenieProp(props, ActionCooldownDuration1PropertyId));
+                    hopCd = Math.Max(hopCd, TryReadCooldownDurationWeenieProp(props, ActionCooldownDuration2PropertyId));
+                    hopCd = Math.Max(hopCd, TryReadCooldownDurationWeenieProp(props, ActionCooldownDuration3PropertyId));
+                    if (hopCd > baseCooldownSeconds)
+                        baseCooldownSeconds = hopCd;
+
+                    bool hopHasTimers = (ReadPropertyIdRef(props, ActionCooldownTimer1PropertyId) is > 0)
+                        || (ReadPropertyIdRef(props, ActionCooldownTimer2PropertyId) is > 0)
+                        || (ReadPropertyIdRef(props, ActionCooldownTimer3PropertyId) is > 0);
+
+                    uint? reqProp = ReadPropertyIdRef(props, FeatActivationCounterNamePropertyId)
+                        ?? ReadPropertyIdRef(props, ActionRequiredNonZeroPropId);
+                    if (!chargePropId.HasValue && reqProp is > 0)
+                        chargePropId = reqProp.Value;
+
+                    // Never overwrite outer castable selector ActionDid after stepping into Spell_Master (0x100011CB).
+                    if (!fromSpellMaster && (fromUsage || hopActive || hopHasTimers || hopCd > 0.0 || hopSpCost > 0 || reqProp is > 0))
+                        resolvedActionDid = curDid;
+                }
+
+                // 1. Inspect Base weenie
+                InspectWeenie(did, baseProps, fromUsage: false, fromSpellMaster: false);
+
+                // 2. Follow Usage_Usable_m_didAction (0x10001AE9) for items/clickies/scrolls/potions
+                uint usageDid = ReadPropertyIdRef(baseProps, UsageActionDidPropertyId) ?? 0u;
+                if (usageDid != 0 && visited.Add(usageDid))
+                {
+                    usageActionProps = _data.GetWeenieProperties(usageDid);
+                    if (usageActionProps is not null)
+                    {
+                        InspectWeenie(usageDid, usageActionProps, fromUsage: true, fromSpellMaster: false);
+
+                        uint usageSmDid = ReadPropertyIdRef(usageActionProps, SpellMasterPropertyId) ?? 0u;
+                        if (usageSmDid != 0 && visited.Add(usageSmDid))
+                        {
+                            usageSpellMasterProps = _data.GetWeenieProperties(usageSmDid);
+                            if (usageSpellMasterProps is not null)
+                                InspectWeenie(usageSmDid, usageSpellMasterProps, fromUsage: false, fromSpellMaster: true);
+                        }
                     }
                 }
-                if (alreadySeen)
-                    break;
-                visited[visitedCount++] = currentDid;
 
-                IPropertyCollection? props = _data.GetWeenieProperties(currentDid);
-                if (props is null)
-                    break;
-                if (hop == 0)
-                    hop0PropsLoaded = true;
-
-                if (string.IsNullOrEmpty(resolvedName) && TryExtractWeenieName(props, currentDid) is { Length: > 0 } extractedName)
-                    resolvedName = extractedName;
-
-                int hopSpCost = TryReadPositiveIntWeenieProp(props, SpellSpCostOverridePropertyId)
-                    ?? TryReadPositiveIntWeenieProp(props, ActionSpCostPropertyId)
-                    ?? 0;
-                if (spCost == 0 && hopSpCost > 0)
-                    spCost = hopSpCost;
-
-                bool hopActive = TryReadBoolWeenieProp(props, ActionIsActivePropertyId) == true;
-                bool hopToggle = TryReadBoolWeenieProp(props, ActionIsTogglePropertyId) == true;
-                bool hopHarmful = TryReadBoolWeenieProp(props, ActionIsHarmfulPropertyId) == true
-                    || TryReadBoolWeenieProp(props, EffectIsHarmfulPropertyId) == true;
-                if (hopActive) isActive = true;
-                if (hopToggle) isToggle = true;
-                if (hopHarmful) isHarmful = true;
-
-                if (!targetType.HasValue)
-                {
-                    int? tt = TryReadBitFieldOrIntWeenieProp(props, ActionTargetTypePropertyId);
-                    if (tt.HasValue && tt.Value != 0)
-                        targetType = tt.Value;
-                }
-
-                if (!sawExtendSupported
-                    && TryReadBitFieldFlag(props, SpellMetamagicFlagsPropId, MetamagicHelper.MetamagicExtendMask) == true)
-                {
-                    sawExtendSupported = true;
-                }
-
-                double hopCd = 0.0;
-                hopCd = Math.Max(hopCd, TryReadCooldownDurationWeenieProp(props, ActionCooldownDuration1PropertyId));
-                hopCd = Math.Max(hopCd, TryReadCooldownDurationWeenieProp(props, ActionCooldownDuration2PropertyId));
-                hopCd = Math.Max(hopCd, TryReadCooldownDurationWeenieProp(props, ActionCooldownDuration3PropertyId));
-                if (hopCd > baseCooldownSeconds)
-                    baseCooldownSeconds = hopCd;
-
-                bool hopHasTimers = false;
-                uint? t1 = ReadPropertyIdRef(props, ActionCooldownTimer1PropertyId);
-                uint? t2 = ReadPropertyIdRef(props, ActionCooldownTimer2PropertyId);
-                uint? t3 = ReadPropertyIdRef(props, ActionCooldownTimer3PropertyId);
-                if (t1 is > 0 && !timerIds.Contains(t1.Value)) { timerIds.Add(t1.Value); hopHasTimers = true; }
-                if (t2 is > 0 && !timerIds.Contains(t2.Value)) { timerIds.Add(t2.Value); hopHasTimers = true; }
-                if (t3 is > 0 && !timerIds.Contains(t3.Value)) { timerIds.Add(t3.Value); hopHasTimers = true; }
-
-                uint? reqProp = ReadPropertyIdRef(props, FeatActivationCounterNamePropertyId)
-                    ?? ReadPropertyIdRef(props, ActionRequiredNonZeroPropId);
-                if (!chargePropId.HasValue && reqProp is > 0)
-                    chargePropId = reqProp.Value;
-
-                // Never overwrite outer castable selector ActionDid after stepping into Spell_Master (0x100011CB).
-                if (!followedSpellMaster && (followedUsageAction || hopActive || hopHasTimers || hopCd > 0.0 || hopSpCost > 0 || reqProp is > 0))
-                    resolvedActionDid = currentDid;
-
-                uint nextUsageDid = ReadPropertyIdRef(props, UsageActionDidPropertyId) ?? 0u;
-                if (nextUsageDid != 0 && nextUsageDid != currentDid)
-                {
-                    currentDid = nextUsageDid;
-                    followedUsageAction = true;
-                    continue;
-                }
-
-                uint nextSpellMaster = ReadPropertyIdRef(props, SpellMasterPropertyId) ?? 0u;
-                if (nextSpellMaster != 0 && nextSpellMaster != currentDid)
+                // 3. Follow Spell_Master (0x100011CB) from Base
+                uint baseSmDid = ReadPropertyIdRef(baseProps, SpellMasterPropertyId) ?? 0u;
+                if (baseSmDid != 0 && visited.Add(baseSmDid))
                 {
                     if (resolvedActionDid == 0)
-                        resolvedActionDid = currentDid;
-                    followedSpellMaster = true;
-                    currentDid = nextSpellMaster;
-                    continue;
+                        resolvedActionDid = did;
+                    baseSpellMasterProps = _data.GetWeenieProperties(baseSmDid);
+                    if (baseSpellMasterProps is not null)
+                        InspectWeenie(baseSmDid, baseSpellMasterProps, fromUsage: false, fromSpellMaster: true);
                 }
 
-                uint nextDid = ReadPropertyIdRef(props, EnhancementCellFeatPropertyId)
-                    ?? ReadFirstFeatDidFromArray(props, EnhancementCellFeatArrayPropertyId)
-                    ?? ReadPropertyIdRef(props, FeatPropertyId)
-                    ?? 0u;
-                if (nextDid == 0 || nextDid == currentDid)
-                    break;
-                currentDid = nextDid;
+                // 4. Follow Enhancement/Feat chain (0x10005CFD / 0x10005CFB / 0x10001801)
+                IPropertyCollection? chainCursor = baseProps;
+                for (int hop = 0; hop < 3 && chainCursor is not null; hop++)
+                {
+                    uint nextFeatDid = ReadPropertyIdRef(chainCursor, EnhancementCellFeatPropertyId)
+                        ?? ReadFirstFeatDidFromArray(chainCursor, EnhancementCellFeatArrayPropertyId)
+                        ?? ReadPropertyIdRef(chainCursor, FeatPropertyId)
+                        ?? 0u;
+                    if (nextFeatDid == 0 || !visited.Add(nextFeatDid))
+                        break;
+
+                    IPropertyCollection? featProps = _data.GetWeenieProperties(nextFeatDid);
+                    if (featProps is null)
+                        break;
+
+                    featChainProps ??= new List<IPropertyCollection>(2);
+                    featChainProps.Add(featProps);
+                    InspectWeenie(nextFeatDid, featProps, fromUsage: false, fromSpellMaster: false);
+
+                    // If a feat points to UsageAction or SpellMaster, inspect those too.
+                    uint featUsageDid = ReadPropertyIdRef(featProps, UsageActionDidPropertyId) ?? 0u;
+                    if (featUsageDid != 0 && visited.Add(featUsageDid))
+                    {
+                        IPropertyCollection? fpUsage = _data.GetWeenieProperties(featUsageDid);
+                        if (fpUsage is not null)
+                        {
+                            usageActionProps ??= fpUsage;
+                            InspectWeenie(featUsageDid, fpUsage, fromUsage: true, fromSpellMaster: false);
+                        }
+                    }
+
+                    uint featSmDid = ReadPropertyIdRef(featProps, SpellMasterPropertyId) ?? 0u;
+                    if (featSmDid != 0 && visited.Add(featSmDid))
+                    {
+                        IPropertyCollection? fpSm = _data.GetWeenieProperties(featSmDid);
+                        if (fpSm is not null)
+                        {
+                            baseSpellMasterProps ??= fpSm;
+                            InspectWeenie(featSmDid, fpSm, fromUsage: false, fromSpellMaster: true);
+                        }
+                    }
+
+                    chainCursor = featProps;
+                }
             }
         }
         catch (Exception ex)
@@ -2031,9 +2198,41 @@ internal sealed class Dh5BuffEngine : IDisposable
             LogErrorRateLimited("weenie-meta", ex);
         }
 
+        // Resolve Timer1 (0x10001DCA), Timer2 (0x10001DC6), Timer3 (0x10001DC7) independently
+        // in strict precedence: Item (0x10001AE9) -> Item's Spell_Master -> Spell_Master (0x100011CB) -> Base -> Feat chain.
+        uint ResolveTimerSlot(uint timerSlotPropId)
+        {
+            if (usageActionProps is not null && ReadPropertyIdRef(usageActionProps, timerSlotPropId) is > 0 and uint u1)
+                return u1;
+            if (usageSpellMasterProps is not null && ReadPropertyIdRef(usageSpellMasterProps, timerSlotPropId) is > 0 and uint u2)
+                return u2;
+            if (baseSpellMasterProps is not null && ReadPropertyIdRef(baseSpellMasterProps, timerSlotPropId) is > 0 and uint u3)
+                return u3;
+            if (baseProps is not null && ReadPropertyIdRef(baseProps, timerSlotPropId) is > 0 and uint u4)
+                return u4;
+            if (featChainProps is not null)
+            {
+                for (int i = 0; i < featChainProps.Count; i++)
+                {
+                    if (ReadPropertyIdRef(featChainProps[i], timerSlotPropId) is > 0 and uint uf)
+                        return uf;
+                }
+            }
+            return 0u;
+        }
+
+        var timerIds = new List<uint>(3);
+        uint t1 = ResolveTimerSlot(ActionCooldownTimer1PropertyId);
+        uint t2 = ResolveTimerSlot(ActionCooldownTimer2PropertyId);
+        uint t3 = ResolveTimerSlot(ActionCooldownTimer3PropertyId);
+        if (t1 > 0) timerIds.Add(t1);
+        if (t2 > 0 && !timerIds.Contains(t2)) timerIds.Add(t2);
+        if (t3 > 0 && !timerIds.Contains(t3)) timerIds.Add(t3);
+
+        bool metadataReadFailed = !hop0PropsLoaded || hadError;
         bool? supportsExtend = sawExtendSupported
             ? true
-            : (hop0PropsLoaded && !hadError ? false : null);
+            : (!metadataReadFailed ? false : null);
 
         var meta = new ResolvedActionMetadata(
             did,
@@ -2047,10 +2246,11 @@ internal sealed class Dh5BuffEngine : IDisposable
             isToggle,
             isHarmful,
             targetType,
-            supportsExtend);
+            supportsExtend,
+            metadataReadFailed);
 
         // Guard against negative-cache poisoning when .dat or PropertyMaster is not yet ready.
-        if (hop0PropsLoaded && !hadError && (!string.IsNullOrEmpty(resolvedName) || _data.PropertyMaster is not null))
+        if (!metadataReadFailed && (!string.IsNullOrEmpty(resolvedName) || _data.PropertyMaster is not null))
             _actionMetaCache[did] = meta;
 
         return meta;
@@ -2099,20 +2299,45 @@ internal sealed class Dh5BuffEngine : IDisposable
 
     internal ActiveBuffCandidate[] ScanActiveBuffsSnapshot()
     {
-        RefreshHotbarDidMap();
-        double serverTs = SafeGetServerTimestamp();
-        double now = CurrentNow;
+        if (Interlocked.Exchange(ref _hotbarMapDirty, 0) != 0 || Volatile.Read(ref _hotbarDidMap).Count == 0)
+            RefreshHotbarDidMap();
 
-        ActiveBuffObservation[]? live = ReadActiveEffectsFromSdk(serverTs, now);
-        if (live is null || live.Length == 0)
+        double now = CurrentNow;
+        ActiveBuffObservation[]? live = null;
+        bool alreadySeeded;
+        lock (_gate)
         {
-            lock (_gate)
-            {
-                live = SnapshotLiveEffectsLocked();
-            }
+            alreadySeeded = _effectsSeededForCharId.HasValue;
+            if (alreadySeeded)
+                live = SnapshotLiveEffectsLocked(now);
         }
 
-        if (live.Length == 0)
+        if (!alreadySeeded)
+        {
+            double serverTs = SafeGetServerTimestamp();
+            ActiveBuffObservation[]? seeded = ReadActiveEffectsFromSdk(serverTs, now);
+            if (seeded is not null)
+            {
+                lock (_gate)
+                {
+                    if (!_disposed)
+                    {
+                        if (_character is > 0 and < ulong.MaxValue)
+                            _effectsSeededForCharId = _character;
+                        for (int i = 0; i < seeded.Length; i++)
+                        {
+                            var eff = seeded[i];
+                            if (!_liveEffectsById.ContainsKey(eff.EffectId))
+                                _liveEffectsById[eff.EffectId] = new LiveEffectState(eff, eff.RemainingSeconds, now);
+                        }
+                        live = SnapshotLiveEffectsLocked(now);
+                    }
+                }
+            }
+            live ??= seeded;
+        }
+
+        if (live is null || live.Length == 0)
             return Array.Empty<ActiveBuffCandidate>();
 
         var hotbarMap = Volatile.Read(ref _hotbarDidMap);
@@ -2306,9 +2531,7 @@ internal sealed class Dh5BuffEngine : IDisposable
                     if (isWeaponSet)
                         continue;
 
-                    uint refDid = (slot.ItemIid == 0 && slot.ShortcutType != WeaponSetShortcutType)
-                        ? slot.ReferenceDid
-                        : 0u;
+                    uint refDid = slot.ReferenceDid;
                     if (refDid == 0 && slot.ItemIid == 0)
                         continue;
 
@@ -2323,7 +2546,7 @@ internal sealed class Dh5BuffEngine : IDisposable
                             slot.ItemIid,
                             slot.MetamagicsOn,
                             slot.MetamagicsOff);
-                        if (!hotbarHasExtend && IsExtendGrantingFeatDid(refDid))
+                        if (!hotbarHasExtend && slot.ItemIid == 0 && IsExtendGrantingFeatDid(refDid))
                             hotbarHasExtend = true;
                     }
 
@@ -2357,7 +2580,7 @@ internal sealed class Dh5BuffEngine : IDisposable
                         ref _hotbarSlotMetaMap,
                         slotMetaMap.Count == 0 ? FrozenDictionary<(int Bar1, int Slot1), HotbarSlotMeta>.Empty : slotMetaMap.ToFrozenDictionary());
                     Volatile.Write(ref _hotbarHasExtend, hotbarHasExtend ? 1 : 0);
-                    _lastHotbarMapRefreshAt = CurrentNow;
+                    Volatile.Write(ref _hotbarMapDirty, 0);
                 }
             }
         }
@@ -2620,11 +2843,17 @@ internal sealed class Dh5BuffEngine : IDisposable
         try { _events.OnEffectUpdateDuration?.AddHandler(OnEffectUpdateDurationAsync); }
         catch (Exception ex) { LogErrorRateLimited("sub-effect-duration", ex); }
 
+        try { _events.OnEffectAblativeUse?.AddHandler(OnEffectAblativeUseAsync); }
+        catch (Exception ex) { LogErrorRateLimited("sub-effect-ablative", ex); }
+
         try { _events.OnEffectDialog?.AddHandler(OnEffectDialogAsync); }
         catch (Exception ex) { LogErrorRateLimited("sub-effect-dialog", ex); }
 
         try { _events.OnHotbarUsage?.AddHandler(OnHotbarUsageAsync); }
         catch (Exception ex) { LogErrorRateLimited("sub-hotbar-usage", ex); }
+
+        try { _events.OnHotbarChange?.AddHandler(OnHotbarChangeAsync); }
+        catch (Exception ex) { LogErrorRateLimited("sub-hotbar-change", ex); }
 
         try { _events.KeyDown?.AddHandler(OnKeyDownAsync); }
         catch (Exception ex) { LogErrorRateLimited("sub-keydown", ex); }
@@ -2655,6 +2884,9 @@ internal sealed class Dh5BuffEngine : IDisposable
 
         try { _events.OnUserInputState?.AddHandler(OnUserInputStateAsync); }
         catch (Exception ex) { LogErrorRateLimited("sub-user-input-state", ex); }
+
+        try { _events.OnUserInput?.AddHandler(OnUserInputAsync); }
+        catch (Exception ex) { LogErrorRateLimited("sub-user-input", ex); }
 
         try { _events.OnLevelup?.AddHandler(_ => OnBuildChangedAsync()); }
         catch (Exception ex) { LogErrorRateLimited("sub-levelup", ex); }
@@ -2816,6 +3048,39 @@ internal sealed class Dh5BuffEngine : IDisposable
         return Task.CompletedTask;
     }
 
+    private Task OnUserInputAsync(uint inputAction, ulong timestamp)
+    {
+        if (_disposed)
+            return Task.CompletedTask;
+
+        bool stopped = false;
+        lock (_gate)
+        {
+            if (_disposed)
+                return Task.CompletedTask;
+
+            double now = CurrentNow;
+            if (now <= _ignoreUserInputUntil)
+                return Task.CompletedTask;
+
+            stopped = HardStopOnUserActionLocked(now);
+        }
+
+        if (stopped)
+            SetLastActionMessage("Cast sequence stopped (user action)");
+
+        return Task.CompletedTask;
+    }
+
+    private Task OnHotbarChangeAsync(HotbarChangeArgs args)
+    {
+        if (_disposed)
+            return Task.CompletedTask;
+
+        Volatile.Write(ref _hotbarMapDirty, 1);
+        return Task.CompletedTask;
+    }
+
     private Task OnEffectExpressAsync(IEffectExpress args)
     {
         if (_disposed || args is null)
@@ -2835,7 +3100,7 @@ internal sealed class Dh5BuffEngine : IDisposable
                 if (_disposed)
                     return Task.CompletedTask;
 
-                _liveEffectsById[effectId] = obs;
+                _liveEffectsById[effectId] = new LiveEffectState(obs, obs.RemainingSeconds, now);
                 TryAutoLearnFromEffectLocked(obs, now);
                 EvaluateLocked(now);
             }
@@ -2899,13 +3164,14 @@ internal sealed class Dh5BuffEngine : IDisposable
 
                 if (_liveEffectsById.TryGetValue(args.EffectId, out var existing))
                 {
-                    _liveEffectsById[args.EffectId] = existing with
+                    var updatedObs = existing.Observation with
                     {
                         RemainingSeconds = rem,
-                        DurationSeconds = orig > 0.0 ? orig : existing.DurationSeconds,
+                        DurationSeconds = orig > 0.0 ? orig : existing.Observation.DurationSeconds,
                         IsPermanent = false,
                         IsPaused = args.IsPaused
                     };
+                    _liveEffectsById[args.EffectId] = new LiveEffectState(updatedObs, rem, now);
                     EvaluateLocked(now);
                 }
             }
@@ -2913,6 +3179,37 @@ internal sealed class Dh5BuffEngine : IDisposable
         catch (Exception ex)
         {
             LogErrorRateLimited("evt-effect-duration", ex);
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private Task OnEffectAblativeUseAsync(IEffectAblativeUse args)
+    {
+        if (_disposed || args is null)
+            return Task.CompletedTask;
+
+        try
+        {
+            lock (_gate)
+            {
+                if (_disposed)
+                    return Task.CompletedTask;
+
+                if (_liveEffectsById.TryGetValue(args.EffectId, out var existing))
+                {
+                    int nextAblative = Math.Max(0, existing.Observation.AblativeReduction - Math.Max(0, args.DamageAmount));
+                    _liveEffectsById[args.EffectId] = existing with
+                    {
+                        Observation = existing.Observation with { AblativeReduction = nextAblative }
+                    };
+                    EvaluateLocked(CurrentNow);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            LogErrorRateLimited("evt-effect-ablative", ex);
         }
 
         return Task.CompletedTask;
@@ -2952,14 +3249,15 @@ internal sealed class Dh5BuffEngine : IDisposable
 
                     if (_liveEffectsById.TryGetValue(args.EffectId, out var existing))
                     {
-                        _liveEffectsById[args.EffectId] = existing with
+                        var enriched = existing.Observation with
                         {
-                            SpellDid = spellDid > 0 ? spellDid : existing.SpellDid,
-                            SourceDid = sourceDid > 0 ? sourceDid : existing.SourceDid,
-                            IsGuildBuff = existing.IsGuildBuff || obs.IsGuildBuff,
-                            IsHarmful = existing.IsHarmful || obs.IsHarmful
+                            SpellDid = spellDid > 0 ? spellDid : existing.Observation.SpellDid,
+                            SourceDid = sourceDid > 0 ? sourceDid : existing.Observation.SourceDid,
+                            IsGuildBuff = existing.Observation.IsGuildBuff || obs.IsGuildBuff,
+                            IsHarmful = existing.Observation.IsHarmful || obs.IsHarmful
                         };
-                        TryAutoLearnFromEffectLocked(_liveEffectsById[args.EffectId], now);
+                        _liveEffectsById[args.EffectId] = existing with { Observation = enriched };
+                        TryAutoLearnFromEffectLocked(enriched, now);
                     }
                     else
                     {
@@ -3046,7 +3344,7 @@ internal sealed class Dh5BuffEngine : IDisposable
                     if (_cooldowns.GetPendingCastRemaining(def.Id, now) > 0.0)
                         continue;
 
-                    baseline ??= SnapshotLiveEffectsLocked();
+                    baseline ??= SnapshotLiveEffectsLocked(now);
                     var meta = BuildResolvedBuffMeta(def);
                     double effectiveGrace = BuffQueueEngine.ResolveEffectivePendingCastGrace(def, _settings);
                     _queue.RecordCastDispatched(
@@ -3218,6 +3516,7 @@ internal sealed class Dh5BuffEngine : IDisposable
 
         ResetCharacterSessionAbilityState();
         _actionMetaCache.Clear();
+        _effectStaticCache.Clear();
         _effectDialogByEffectId.Clear();
         _effectDialogByDid.Clear();
         _effectDurationHints.Clear();
@@ -3229,6 +3528,7 @@ internal sealed class Dh5BuffEngine : IDisposable
 
             _character = null;
             _activeProfileCharacterId = null;
+            _effectsSeededForCharId = null;
             _inTown = false;
             _isDead = false;
             _selfSpellPoints = null;
@@ -3695,8 +3995,61 @@ internal sealed class Dh5BuffEngine : IDisposable
     }
 
     // -------------------------------------------------------------------------
-    // Effect Reading & Metadata Helpers
+    // Effect Reading & Metadata Helpers (Bounded Static Effect Weenie Cache)
     // -------------------------------------------------------------------------
+
+    private CachedEffectStaticInfo? GetOrComputeEffectStaticInfo(int effectDid)
+    {
+        if (effectDid <= 0)
+            return null;
+
+        if (_effectStaticCache.TryGetValue(effectDid, out var cached))
+            return cached;
+
+        uint uDid = unchecked((uint)effectDid);
+        IPropertyCollection? weenieProps = SafeGetWeenieProperties(uDid);
+        if (weenieProps is null)
+            return null; // Do NOT poison-cache when .dat / PropertyMaster is not yet ready!
+
+        string name = TryExtractWeenieName(weenieProps, uDid) ?? "";
+        bool isGuildBuff = TryReadBoolWeenieProp(weenieProps, EffectIsGuildBuffPropertyId) == true;
+        bool isHarmful = TryReadBoolWeenieProp(weenieProps, EffectIsHarmfulPropertyId) == true
+            || TryReadBoolWeenieProp(weenieProps, ActionIsHarmfulPropertyId) == true;
+        double? weenieDuration = TryReadPositiveDurationWeenieProp(weenieProps, EffectDurationPropertyId);
+
+        var info = new CachedEffectStaticInfo(name, isHarmful, isGuildBuff, weenieDuration);
+
+        // Guard against negative-cache poisoning when PropertyMaster is unavailable and name couldn't resolve.
+        if (!string.IsNullOrEmpty(name) || _data.PropertyMaster is not null)
+        {
+            if (_effectStaticCache.Count >= MaxEffectWeenieCacheEntries)
+                _effectStaticCache.Clear();
+            _effectStaticCache[effectDid] = info;
+        }
+
+        return info;
+    }
+
+    private static double? TryReadPositiveDurationWeenieProp(IPropertyCollection props, uint propId)
+    {
+        try
+        {
+            float? f = props.GetFloatPropertyValue(propId);
+            if (f.HasValue && float.IsFinite(f.Value) && f.Value > 0f)
+                return f.Value;
+            double? d = props.GetDoublePropertyValue(propId);
+            if (d.HasValue && double.IsFinite(d.Value) && d.Value > 0.0)
+                return d.Value;
+            int? i32 = props.GetInt32PropertyValue(propId);
+            if (i32.HasValue && i32.Value > 0)
+                return i32.Value;
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
 
     private ActiveBuffObservation[]? ReadActiveEffectsFromSdk(double serverTimestamp, double monoNow)
     {
@@ -3729,12 +4082,14 @@ internal sealed class Dh5BuffEngine : IDisposable
             int effectId = eff.EffectId != 0 ? eff.EffectId : kv.Key;
             int effectDid = eff.EffectDid;
 
-            IPropertyCollection? weenieProps = effectDid > 0 ? SafeGetWeenieProperties(unchecked((uint)effectDid)) : null;
-            string name = ResolveEffectName(effectDid, eff.Properties, weenieProps);
-            bool isGuildBuff = DetectIsGuildBuff(eff.Properties, weenieProps);
-            bool isHarmful = DetectIsHarmful(eff.Properties, weenieProps);
+            CachedEffectStaticInfo? staticInfo = GetOrComputeEffectStaticInfo(effectDid);
+            string name = ResolveEffectName(effectDid, eff.Properties, staticInfo);
+            bool isGuildBuff = DetectIsGuildBuff(eff.Properties, staticInfo);
+            bool isHarmful = DetectIsHarmful(eff.Properties, staticInfo);
 
-            double? durationSeconds = eff.Duration is float d && float.IsFinite(d) && d > 0f ? d : null;
+            double? durationSeconds = eff.Duration is float d && float.IsFinite(d) && d > 0f
+                ? d
+                : staticInfo?.WeenieDurationSeconds;
             double? remainingSeconds = null;
             bool isPaused = eff.IsPaused;
             bool isPermanent = false;
@@ -3821,12 +4176,14 @@ internal sealed class Dh5BuffEngine : IDisposable
 
     private ActiveBuffObservation BuildObservationFromExpress(int effectId, int effectDid, IEffectExpress args, double serverTimestamp)
     {
-        IPropertyCollection? weenieProps = effectDid > 0 ? SafeGetWeenieProperties(unchecked((uint)effectDid)) : null;
-        string name = ResolveEffectName(effectDid, args.Properties, weenieProps);
-        bool isGuildBuff = DetectIsGuildBuff(args.Properties, weenieProps);
-        bool isHarmful = DetectIsHarmful(args.Properties, weenieProps);
+        CachedEffectStaticInfo? staticInfo = GetOrComputeEffectStaticInfo(effectDid);
+        string name = ResolveEffectName(effectDid, args.Properties, staticInfo);
+        bool isGuildBuff = DetectIsGuildBuff(args.Properties, staticInfo);
+        bool isHarmful = DetectIsHarmful(args.Properties, staticInfo);
 
-        double? durationSeconds = args.Duration is float d && float.IsFinite(d) && d > 0f ? d : null;
+        double? durationSeconds = args.Duration is float d && float.IsFinite(d) && d > 0f
+            ? d
+            : staticInfo?.WeenieDurationSeconds;
         double? remainingSeconds = null;
         bool isPermanent = false;
 
@@ -3870,12 +4227,14 @@ internal sealed class Dh5BuffEngine : IDisposable
 
     private ActiveBuffObservation BuildObservationFromDialog(IEffectDialog args, uint spellDid, uint sourceDid, double serverTimestamp)
     {
-        IPropertyCollection? weenieProps = args.EffectDid > 0 ? SafeGetWeenieProperties(unchecked((uint)args.EffectDid)) : null;
-        string name = ResolveEffectName(args.EffectDid, args.Properties, weenieProps);
-        bool isGuildBuff = DetectIsGuildBuff(args.Properties, weenieProps);
-        bool isHarmful = DetectIsHarmful(args.Properties, weenieProps);
+        CachedEffectStaticInfo? staticInfo = GetOrComputeEffectStaticInfo(args.EffectDid);
+        string name = ResolveEffectName(args.EffectDid, args.Properties, staticInfo);
+        bool isGuildBuff = DetectIsGuildBuff(args.Properties, staticInfo);
+        bool isHarmful = DetectIsHarmful(args.Properties, staticInfo);
 
-        double? durationSeconds = args.Duration is float d && float.IsFinite(d) && d > 0f ? d : null;
+        double? durationSeconds = args.Duration is float d && float.IsFinite(d) && d > 0f
+            ? d
+            : staticInfo?.WeenieDurationSeconds;
         double? remainingSeconds = null;
         bool isPermanent = !durationSeconds.HasValue;
 
@@ -3904,7 +4263,7 @@ internal sealed class Dh5BuffEngine : IDisposable
             sourceDid);
     }
 
-    private string ResolveEffectName(int effectDid, List<IProperty>? effectProps, IPropertyCollection? weenieProps)
+    private string ResolveEffectName(int effectDid, List<IProperty>? effectProps, CachedEffectStaticInfo? staticInfo)
     {
         if (effectProps is not null)
         {
@@ -3915,19 +4274,15 @@ internal sealed class Dh5BuffEngine : IDisposable
                 if (p.PropertyId is EffectNamePropertyId or ActionNameStringInfoPropertyId or WeenieNamePropertyId
                     || string.Equals(p.PropertyName, "Name", StringComparison.OrdinalIgnoreCase))
                 {
-                    string? text = ExtractNameFromProperty(p, unchecked((uint)Math.Max(0, effectDid)), weenieProps);
+                    string? text = ExtractNameFromProperty(p, unchecked((uint)Math.Max(0, effectDid)), null);
                     if (!string.IsNullOrEmpty(text))
                         return text;
                 }
             }
         }
 
-        if (weenieProps is not null)
-        {
-            string? wName = TryExtractWeenieName(weenieProps, unchecked((uint)Math.Max(0, effectDid)));
-            if (!string.IsNullOrEmpty(wName))
-                return wName;
-        }
+        if (!string.IsNullOrEmpty(staticInfo?.Name))
+            return staticInfo.Name;
 
         if (effectProps is not null)
         {
@@ -3936,7 +4291,7 @@ internal sealed class Dh5BuffEngine : IDisposable
                 var p = effectProps[i];
                 if (p?.PropertyName is not null && p.PropertyName.Contains("Name", StringComparison.OrdinalIgnoreCase))
                 {
-                    string? text = ExtractNameFromProperty(p, unchecked((uint)Math.Max(0, effectDid)), weenieProps);
+                    string? text = ExtractNameFromProperty(p, unchecked((uint)Math.Max(0, effectDid)), null);
                     if (!string.IsNullOrEmpty(text))
                         return text;
                 }
@@ -3959,7 +4314,7 @@ internal sealed class Dh5BuffEngine : IDisposable
         };
     }
 
-    private static bool DetectIsGuildBuff(List<IProperty>? effectProps, IPropertyCollection? weenieProps)
+    private static bool DetectIsGuildBuff(List<IProperty>? effectProps, CachedEffectStaticInfo? staticInfo)
     {
         if (effectProps is not null)
         {
@@ -3975,13 +4330,10 @@ internal sealed class Dh5BuffEngine : IDisposable
             }
         }
 
-        if (weenieProps is not null && TryReadBoolWeenieProp(weenieProps, EffectIsGuildBuffPropertyId) == true)
-            return true;
-
-        return false;
+        return staticInfo?.IsGuildBuff == true;
     }
 
-    private static bool DetectIsHarmful(List<IProperty>? effectProps, IPropertyCollection? weenieProps)
+    private static bool DetectIsHarmful(List<IProperty>? effectProps, CachedEffectStaticInfo? staticInfo)
     {
         if (effectProps is not null)
         {
@@ -3997,25 +4349,28 @@ internal sealed class Dh5BuffEngine : IDisposable
             }
         }
 
-        if (weenieProps is not null
-            && (TryReadBoolWeenieProp(weenieProps, EffectIsHarmfulPropertyId) == true
-                || TryReadBoolWeenieProp(weenieProps, ActionIsHarmfulPropertyId) == true))
-        {
-            return true;
-        }
-
-        return false;
+        return staticInfo?.IsHarmful == true;
     }
 
-    private ActiveBuffObservation[] SnapshotLiveEffectsLocked()
+    private ActiveBuffObservation[] SnapshotLiveEffectsLocked(double now)
     {
         if (_liveEffectsById.Count == 0)
             return Array.Empty<ActiveBuffObservation>();
 
         var arr = new ActiveBuffObservation[_liveEffectsById.Count];
         int idx = 0;
-        foreach (var val in _liveEffectsById.Values)
-            arr[idx++] = val;
+        foreach (var state in _liveEffectsById.Values)
+        {
+            var obs = state.Observation;
+            if (!obs.IsPermanent && state.SampledRemainingSeconds.HasValue)
+            {
+                double projected = obs.IsPaused
+                    ? state.SampledRemainingSeconds.Value
+                    : Math.Max(0.0, state.SampledRemainingSeconds.Value - Math.Max(0.0, now - state.SampledAtMono));
+                obs = obs with { RemainingSeconds = projected };
+            }
+            arr[idx++] = obs;
+        }
         return arr;
     }
 
@@ -4037,7 +4392,7 @@ internal sealed class Dh5BuffEngine : IDisposable
                 Volatile.Write(ref _hotbarDidMap, FrozenDictionary<(int Bar1, int Slot1), uint>.Empty);
                 Volatile.Write(ref _hotbarSlotMetaMap, FrozenDictionary<(int Bar1, int Slot1), HotbarSlotMeta>.Empty);
                 Volatile.Write(ref _hotbarHasExtend, 0);
-                _lastHotbarMapRefreshAt = CurrentNow;
+                Volatile.Write(ref _hotbarMapDirty, 0);
                 return;
             }
 
@@ -4048,7 +4403,8 @@ internal sealed class Dh5BuffEngine : IDisposable
             {
                 if (slot is null || slot.Bar >= 20 || slot.Slot >= 10)
                     continue;
-                if (slot.ItemIid == 0 && slot.ShortcutType != WeaponSetShortcutType && slot.ReferenceDid > 0)
+                bool isWeaponSet = slot.ShortcutType == WeaponSetShortcutType && slot.ItemIid == 0;
+                if (!isWeaponSet && slot.ReferenceDid > 0)
                 {
                     var key = ((int)slot.Bar + 1, (int)slot.Slot + 1);
                     map[key] = slot.ReferenceDid;
@@ -4060,7 +4416,7 @@ internal sealed class Dh5BuffEngine : IDisposable
                         slot.ItemIid,
                         slot.MetamagicsOn,
                         slot.MetamagicsOff);
-                    if (!hotbarHasExtend && IsExtendGrantingFeatDid(slot.ReferenceDid))
+                    if (!hotbarHasExtend && slot.ItemIid == 0 && IsExtendGrantingFeatDid(slot.ReferenceDid))
                         hotbarHasExtend = true;
                 }
             }
@@ -4072,7 +4428,7 @@ internal sealed class Dh5BuffEngine : IDisposable
                 ref _hotbarSlotMetaMap,
                 slotMetaMap.Count == 0 ? FrozenDictionary<(int Bar1, int Slot1), HotbarSlotMeta>.Empty : slotMetaMap.ToFrozenDictionary());
             Volatile.Write(ref _hotbarHasExtend, hotbarHasExtend ? 1 : 0);
-            _lastHotbarMapRefreshAt = CurrentNow;
+            Volatile.Write(ref _hotbarMapDirty, 0);
         }
         catch (Exception ex)
         {
@@ -4436,19 +4792,36 @@ internal sealed class Dh5BuffEngine : IDisposable
 
     private static uint? ReadPropertyIdRef(IPropertyCollection props, uint propId)
     {
+        // DH5 Watch-Out: GetUInt32PropertyValue & GetInt32PropertyValue both return null for 0x10001DCA/6/7!
+        // Also GetProperty<IUInt32Property>(id) throws InvalidCastException if property at id is not IUInt32Property.
         try
         {
-            // Exact DDO PropertyType = 19 rule: GetPropertyIdProperty(id)?.UInt32Value ?? GetUInt32PropertyValue(id)
-            uint? val = props.GetPropertyIdProperty(propId)?.UInt32Value
-                ?? props.GetUInt32PropertyValue(propId);
-            if (val is > 0)
-                return val;
-
             IProperty? raw = props.GetProperty(propId);
-            if (raw is IUInt32Property u32 && u32.UInt32Value is > 0)
-                return u32.UInt32Value;
+            if (raw is IUInt32Property rawU32 && rawU32.UInt32Value is > 0)
+                return rawU32.UInt32Value;
+
+            try
+            {
+                IUInt32Property? typedU32 = props.GetProperty<IUInt32Property>(propId);
+                if (typedU32?.UInt32Value is > 0)
+                    return typedU32.UInt32Value;
+            }
+            catch
+            {
+                // Non-IUInt32Property at propId throws InvalidCastException on generic GetProperty<T>; fall through safely.
+            }
+
+            uint? propIdVal = props.GetPropertyIdProperty(propId)?.UInt32Value;
+            if (propIdVal is > 0)
+                return propIdVal;
+
+            uint? u32Val = props.GetUInt32PropertyValue(propId);
+            if (u32Val is > 0)
+                return u32Val;
+
             if (raw is IInt32Property i32 && i32.Int32Value is > 0)
                 return unchecked((uint)i32.Int32Value.Value);
+
             return raw?.Value switch
             {
                 uint u when u > 0 => u,
@@ -4783,28 +5156,108 @@ internal sealed class Dh5BuffEngine : IDisposable
         }
     }
 
-    private static double? TryReadEntityDoubleProperty(IEntity me, uint propId)
+    private static ServerTimerObservation ReadEntityServerTimerObservation(IEntity me, uint propId)
     {
         try
         {
             IProperty? prop = me.GetProperty(propId) ?? me.InstanceProperties?.GetProperty(propId);
-            if (prop is IDoubleProperty dp && dp.DoubleValue.HasValue && double.IsFinite(dp.DoubleValue.Value))
-                return dp.DoubleValue.Value;
-            if (prop is IFloatProperty fp && fp.FloatValue.HasValue && float.IsFinite(fp.FloatValue.Value))
-                return fp.FloatValue.Value;
-            if (prop?.Value is double dv && double.IsFinite(dv))
-                return dv;
-            if (prop?.Value is float fv && float.IsFinite(fv))
-                return fv;
+            if (prop is null)
+            {
+                double? instD = me.InstanceProperties?.GetDoublePropertyValue(propId);
+                if (instD.HasValue)
+                    return double.IsFinite(instD.Value)
+                        ? ServerTimerObservation.Present(instD.Value)
+                        : ServerTimerObservation.ReadFailed("Non-finite double timer value");
 
-            double? instD = me.InstanceProperties?.GetDoublePropertyValue(propId);
-            if (instD.HasValue && double.IsFinite(instD.Value))
-                return instD.Value;
-            return null;
+                float? instF = me.InstanceProperties?.GetFloatPropertyValue(propId);
+                if (instF.HasValue)
+                    return float.IsFinite(instF.Value)
+                        ? ServerTimerObservation.Present(instF.Value)
+                        : ServerTimerObservation.ReadFailed("Non-finite float timer value");
+
+                int? instI = me.InstanceProperties?.GetInt32PropertyValue(propId);
+                if (instI.HasValue)
+                    return ServerTimerObservation.Present(instI.Value);
+
+                return ServerTimerObservation.NotOnCharacter;
+            }
+
+            if (TryExtractFiniteNumericProperty(prop, out double endsAt))
+                return ServerTimerObservation.Present(endsAt);
+
+            return ServerTimerObservation.ReadFailed($"Property value unreadable ({prop.GetType().Name})");
         }
-        catch
+        catch (Exception ex)
         {
-            return null;
+            return ServerTimerObservation.ReadFailed($"{ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    private static double? TryReadEntityNumericProperty(IEntity me, uint propId)
+    {
+        var obs = ReadEntityServerTimerObservation(me, propId);
+        return obs.Kind == ServerTimerStateKind.Present ? obs.RawEndsAt : null;
+    }
+
+    private static bool TryExtractFiniteNumericProperty(IProperty prop, out double value)
+    {
+        value = 0.0;
+        if (prop is IDoubleProperty dp && dp.DoubleValue.HasValue)
+        {
+            if (double.IsFinite(dp.DoubleValue.Value))
+            {
+                value = dp.DoubleValue.Value;
+                return true;
+            }
+            return false;
+        }
+        if (prop is IFloatProperty fp && fp.FloatValue.HasValue)
+        {
+            if (float.IsFinite(fp.FloatValue.Value))
+            {
+                value = fp.FloatValue.Value;
+                return true;
+            }
+            return false;
+        }
+        if (prop is IInt32Property i32 && i32.Int32Value.HasValue)
+        {
+            value = i32.Int32Value.Value;
+            return true;
+        }
+        if (prop is IUInt32Property u32 && u32.UInt32Value.HasValue)
+        {
+            value = u32.UInt32Value.Value;
+            return true;
+        }
+        if (prop is IInt64Property i64 && i64.Int64Value.HasValue)
+        {
+            value = i64.Int64Value.Value;
+            return true;
+        }
+
+        switch (prop.Value)
+        {
+            case double dv when double.IsFinite(dv):
+                value = dv;
+                return true;
+            case float fv when float.IsFinite(fv):
+                value = fv;
+                return true;
+            case int iv:
+                value = iv;
+                return true;
+            case uint uv:
+                value = uv;
+                return true;
+            case long lv:
+                value = lv;
+                return true;
+            case ulong ulv:
+                value = ulv;
+                return true;
+            default:
+                return false;
         }
     }
 
@@ -4845,7 +5298,7 @@ internal sealed class Dh5BuffEngine : IDisposable
         Volatile.Write(ref _hotbarSlotMetaMap, FrozenDictionary<(int Bar1, int Slot1), HotbarSlotMeta>.Empty);
         Volatile.Write(ref _hotbarHasExtend, 0);
         Volatile.Write(ref _buildExtendDirty, 1);
-        _lastHotbarMapRefreshAt = double.NegativeInfinity;
+        Volatile.Write(ref _hotbarMapDirty, 1);
     }
 
     private void CommitSettingsLocked(Settings updated)

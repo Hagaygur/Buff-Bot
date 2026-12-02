@@ -577,7 +577,9 @@ public sealed class BuffConfigControl : UserControl
             foreach (var def in _currentSettings.Buffs)
             {
                 string stateText = statusById.TryGetValue(def.Id, out var st)
-                    ? st.State.ToString()
+                    ? (st.State is BuffStateKind.Missing or BuffStateKind.Expiring && st.Readiness == CastReadinessKind.CooldownUnreadable
+                        ? "CD? (Cooldown unreadable)"
+                        : st.State.ToString())
                     : (def.Enabled ? "Idle" : "Disabled");
                 string didsText = def.EffectDids is { Length: > 0 } dids
                     ? string.Join(",", dids.Select(d => $"0x{d:X}"))

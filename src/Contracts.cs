@@ -44,7 +44,25 @@ public enum CastReadinessKind
     LowSpellPoints = 3,
     PendingCast = 4,
     Snoozed = 5,
-    Unconfigured = 6
+    Unconfigured = 6,
+    CooldownUnreadable = 7
+}
+
+public enum ServerTimerStateKind
+{
+    NotOnCharacter = 0,
+    Present = 1,
+    ReadFailed = 2
+}
+
+public readonly record struct ServerTimerObservation(
+    ServerTimerStateKind Kind,
+    double RawEndsAt,
+    string? Error = null)
+{
+    public static ServerTimerObservation NotOnCharacter => new(ServerTimerStateKind.NotOnCharacter, 0.0, null);
+    public static ServerTimerObservation Present(double endsAt) => new(ServerTimerStateKind.Present, endsAt, null);
+    public static ServerTimerObservation ReadFailed(string? error) => new(ServerTimerStateKind.ReadFailed, 0.0, error);
 }
 
 public enum BuffExtendMode
@@ -657,7 +675,8 @@ public sealed record ResolvedBuffActionMeta(
     uint? ChargePropId = null,
     int SpellPointCost = 0,
     double KnownCooldownSeconds = 0.0,
-    bool? SupportsExtend = null);
+    bool? SupportsExtend = null,
+    bool MetadataReadFailed = false);
 
 public sealed record BuffRuntimeStatus(
     BuffDefinition Definition,
@@ -737,6 +756,7 @@ public sealed class BuffCooldownTracker
     private readonly Dictionary<uint, (double Until, double RecordedAt)> _speculativeActionUntil = new();
     private readonly Dictionary<string, (int Hotbar, int Slot, uint ActionDid)> _pendingSpeculativeByBuffId = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<uint, double> _serverTimerExpiry = new();
+    private readonly Dictionary<uint, ServerTimerObservation> _serverTimerObservations = new();
     private readonly HashSet<uint> _hydratedServerTimers = new();
     private readonly Dictionary<uint, int> _chargeValues = new();
     private readonly HashSet<uint> _everPositiveChargeProps = new();
@@ -745,6 +765,12 @@ public sealed class BuffCooldownTracker
 
     private double _lastServerTimestamp;
     private double _lastServerSampleMono;
+    private bool _lastHydrationFailed;
+
+    public bool RequireHydratedTimers { get; set; }
+
+    public bool TryGetServerTimerObservation(uint timerPropId, out ServerTimerObservation observation) =>
+        _serverTimerObservations.TryGetValue(timerPropId, out observation);
 
     // Global Cast Gate state (server GCD timers + server cast/effect stages + progress bar + local animation/GCD floor)
     private double _serverSpellGcdExpiry;
@@ -832,24 +858,79 @@ public sealed class BuffCooldownTracker
         bool hydrationSucceeded,
         double now)
     {
+        Dictionary<uint, ServerTimerObservation>? timerObs = null;
+        if (timerExpiries is not null)
+        {
+            timerObs = new Dictionary<uint, ServerTimerObservation>(timerExpiries.Count);
+            foreach (var kv in timerExpiries)
+            {
+                if (kv.Key == 0)
+                    continue;
+                if (!hydrationSucceeded)
+                    timerObs[kv.Key] = ServerTimerObservation.ReadFailed("Timer hydration failed");
+                else if (!double.IsFinite(kv.Value))
+                    timerObs[kv.Key] = ServerTimerObservation.ReadFailed("Non-finite timer expiry");
+                else if (kv.Value > 0.0)
+                    timerObs[kv.Key] = ServerTimerObservation.Present(kv.Value);
+                else
+                    timerObs[kv.Key] = ServerTimerObservation.NotOnCharacter;
+            }
+        }
+
+        UpdateServerTimerObservations(serverTimestamp, timerObs, chargeObservations, hydrationSucceeded, now);
+    }
+
+    public void UpdateServerTimerObservations(
+        double serverTimestamp,
+        IReadOnlyDictionary<uint, ServerTimerObservation>? timerObservations,
+        IReadOnlyDictionary<uint, int?>? chargeObservations,
+        bool hydrationSucceeded,
+        double now)
+    {
         if (double.IsFinite(serverTimestamp) && serverTimestamp > 0.0)
         {
             _lastServerTimestamp = serverTimestamp;
             _lastServerSampleMono = double.IsFinite(now) ? now : 0.0;
         }
 
-        if (timerExpiries is not null)
+        _lastHydrationFailed = !hydrationSucceeded;
+
+        if (timerObservations is not null)
         {
-            foreach (var kv in timerExpiries)
+            foreach (var kv in timerObservations)
             {
-                if (kv.Key == 0)
+                uint tid = kv.Key;
+                if (tid == 0)
                     continue;
-                if (hydrationSucceeded)
-                    _hydratedServerTimers.Add(kv.Key);
-                if (double.IsFinite(kv.Value) && kv.Value > 0.0)
-                    _serverTimerExpiry[kv.Key] = kv.Value;
-                else
-                    _serverTimerExpiry.Remove(kv.Key);
+
+                var obs = kv.Value;
+                if (obs.Kind == ServerTimerStateKind.Present && !double.IsFinite(obs.RawEndsAt))
+                    obs = ServerTimerObservation.ReadFailed("Non-finite timer expiry");
+
+                _serverTimerObservations[tid] = obs;
+                switch (obs.Kind)
+                {
+                    case ServerTimerStateKind.Present:
+                        if (hydrationSucceeded)
+                            _hydratedServerTimers.Add(tid);
+                        if (obs.RawEndsAt > 0.0)
+                            _serverTimerExpiry[tid] = obs.RawEndsAt;
+                        else
+                            _serverTimerExpiry.Remove(tid);
+                        break;
+
+                    case ServerTimerStateKind.NotOnCharacter:
+                        if (hydrationSucceeded)
+                            _hydratedServerTimers.Add(tid);
+                        _serverTimerExpiry.Remove(tid);
+                        break;
+
+                    case ServerTimerStateKind.ReadFailed:
+                    default:
+                        _hydratedServerTimers.Remove(tid);
+                        _serverTimerExpiry.Remove(tid);
+                        break;
+                }
             }
         }
 
@@ -953,7 +1034,7 @@ public sealed class BuffCooldownTracker
 
         snoozeRemaining = GetSnoozeRemaining(def.Id, now);
         pendingRemaining = GetPendingCastRemaining(def.Id, now);
-        cooldownRemaining = ComputeCooldownRemaining(def, meta, now);
+        ComputeCooldownState(def, meta, now, out cooldownRemaining, out bool cooldownUnreadable);
         chargesRemaining = ComputeObservedCharges(meta);
 
         if (snoozeRemaining > 0.0)
@@ -967,6 +1048,9 @@ public sealed class BuffCooldownTracker
 
         if (cooldownRemaining > 0.0)
             return CastReadinessKind.OnCooldown;
+
+        if (cooldownUnreadable)
+            return CastReadinessKind.CooldownUnreadable;
 
         if (chargesRemaining is <= 0)
             return CastReadinessKind.NoCharges;
@@ -1167,6 +1251,7 @@ public sealed class BuffCooldownTracker
         _speculativeActionUntil.Clear();
         _pendingSpeculativeByBuffId.Clear();
         _serverTimerExpiry.Clear();
+        _serverTimerObservations.Clear();
         _hydratedServerTimers.Clear();
         _chargeValues.Clear();
         _everPositiveChargeProps.Clear();
@@ -1174,6 +1259,7 @@ public sealed class BuffCooldownTracker
         _snoozeUntil.Clear();
         _lastServerTimestamp = 0.0;
         _lastServerSampleMono = 0.0;
+        _lastHydrationFailed = false;
         _serverSpellGcdExpiry = 0.0;
         _serverActionGcdExpiry = 0.0;
         _lastGlobalServerNow = 0.0;
@@ -1186,12 +1272,12 @@ public sealed class BuffCooldownTracker
         _localGcdFloorUntil = 0.0;
     }
 
-    private double ComputeCooldownRemaining(BuffDefinition def, ResolvedBuffActionMeta? meta, double now)
+    private void ComputeCooldownState(BuffDefinition def, ResolvedBuffActionMeta? meta, double now, out double remaining, out bool unreadable)
     {
+        remaining = 0.0;
+        unreadable = false;
         if (!double.IsFinite(now))
-            return 0.0;
-
-        double remaining = 0.0;
+            return;
 
         // 1. Explicit local cooldowns (user CooldownOverrideSeconds or direct RecordLocalCooldown calls)
         if (def.IsHotbar
@@ -1216,14 +1302,25 @@ public sealed class BuffCooldownTracker
             remaining = Math.Max(remaining, resUntil - now);
         }
 
-        // 2. Authoritative hydrated server cooldown timers
-        bool allServerTimersHydrated = false;
-        if (meta?.CooldownTimerPropIds is { Length: > 0 } timerIds && _lastServerTimestamp > 0.0)
+        if (meta is { MetadataReadFailed: true })
         {
-            double elapsed = now > _lastServerSampleMono
-                ? Math.Min(now - _lastServerSampleMono, MaxServerProjectionSeconds)
-                : 0.0;
-            double serverNow = _lastServerTimestamp + elapsed;
+            unreadable = true;
+            return;
+        }
+
+        // 2. Authoritative hydrated server cooldown timers (3-way: NotOnCharacter / Present / ReadFailed)
+        bool allServerTimersHydrated = false;
+        if (meta?.CooldownTimerPropIds is { Length: > 0 } timerIds)
+        {
+            bool hasServerClock = _lastServerTimestamp > 0.0;
+            double serverNow = 0.0;
+            if (hasServerClock)
+            {
+                double elapsed = now > _lastServerSampleMono
+                    ? Math.Min(now - _lastServerSampleMono, MaxServerProjectionSeconds)
+                    : 0.0;
+                serverNow = _lastServerTimestamp + elapsed;
+            }
 
             bool hasAnyTimerId = false;
             bool allHydrated = true;
@@ -1233,20 +1330,48 @@ public sealed class BuffCooldownTracker
                 if (tid == 0)
                     continue;
                 hasAnyTimerId = true;
-                if (!_hydratedServerTimers.Contains(tid))
-                    allHydrated = false;
 
-                if (_serverTimerExpiry.TryGetValue(tid, out double expiry)
-                    && expiry > serverNow + ServerCooldownEpsilonSeconds)
+                if (_serverTimerObservations.TryGetValue(tid, out var obs))
                 {
-                    remaining = Math.Max(remaining, expiry - serverNow);
+                    switch (obs.Kind)
+                    {
+                        case ServerTimerStateKind.ReadFailed:
+                            allHydrated = false;
+                            unreadable = true;
+                            break;
+
+                        case ServerTimerStateKind.Present:
+                            if (!_hydratedServerTimers.Contains(tid))
+                                allHydrated = false;
+                            if (!hasServerClock)
+                            {
+                                if (obs.RawEndsAt > 0.0)
+                                    unreadable = true;
+                            }
+                            else if (obs.RawEndsAt > serverNow + ServerCooldownEpsilonSeconds)
+                            {
+                                remaining = Math.Max(remaining, obs.RawEndsAt - serverNow);
+                            }
+                            break;
+
+                        case ServerTimerStateKind.NotOnCharacter:
+                            if (!_hydratedServerTimers.Contains(tid))
+                                allHydrated = false;
+                            break;
+                    }
+                }
+                else
+                {
+                    allHydrated = false;
+                    if (RequireHydratedTimers || _lastHydrationFailed)
+                        unreadable = true;
                 }
             }
-            allServerTimersHydrated = hasAnyTimerId && allHydrated;
+
+            allServerTimersHydrated = hasAnyTimerId && allHydrated && hasServerClock && !unreadable;
         }
 
-        // 3. Speculative local cooldowns (from .dat KnownCooldownSeconds) — suppressed when a post-cast
-        //    hydrated server snapshot authoritatively confirms all timers for this ability are inactive.
+        // 3. Speculative local cooldowns (only if explicitly recorded via RecordSpeculativeCooldown)
         if (def.IsHotbar
             && _speculativeHotbarUntil.TryGetValue((def.Hotbar, def.Slot), out var specHb)
             && specHb.Until > now
@@ -1271,8 +1396,6 @@ public sealed class BuffCooldownTracker
         {
             remaining = Math.Max(remaining, specRes.Until - now);
         }
-
-        return remaining;
     }
 
     private int? ComputeObservedCharges(ResolvedBuffActionMeta? meta)

@@ -1302,6 +1302,9 @@ internal sealed class Dh5BuffBotUi : IDisposable
         if (status.Readiness == CastReadinessKind.OnCooldown)
             return (string.Create(CultureInfo.InvariantCulture, $"[CD {status.CooldownRemainingSeconds:0.0}s]"), ArgbToVec4(_palette.PendingAccentArgb));
 
+        if (status.Readiness == CastReadinessKind.CooldownUnreadable)
+            return ("[CD?]", ArgbToVec4(_palette.PreFightAccentArgb));
+
         if (status.Readiness == CastReadinessKind.NoCharges)
             return ("[0 CHG]", ArgbToVec4(_palette.PreFightAccentArgb));
 

@@ -38,6 +38,7 @@ public sealed class BuffQueueEngine
     private bool _activeSequenceBaselinePresent;
     private double? _activeSequenceBaselineRemaining;
     private readonly Dictionary<string, int> _sequenceTotalAttemptsByBuffId = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, double> _sequenceLastAttemptAtByBuffId = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _skippedBuffIds = new(StringComparer.OrdinalIgnoreCase);
     private string? _lastSequenceNote;
 
@@ -105,6 +106,7 @@ public sealed class BuffQueueEngine
         _pendingSequenceAutoCancelMessage = null;
         ClearActiveSequenceTarget();
         _sequenceTotalAttemptsByBuffId.Clear();
+        _sequenceLastAttemptAtByBuffId.Clear();
         _skippedBuffIds.Clear();
         _lastSequenceNote = null;
 
@@ -125,6 +127,7 @@ public sealed class BuffQueueEngine
         _pendingSequenceAutoCancelMessage = null;
         ClearActiveSequenceTarget();
         _sequenceTotalAttemptsByBuffId.Clear();
+        _sequenceLastAttemptAtByBuffId.Clear();
         _skippedBuffIds.Clear();
         _lastSequenceNote = reason;
         return true;
@@ -138,6 +141,7 @@ public sealed class BuffQueueEngine
         bool isNewTarget = !string.Equals(_activeSequenceBuffId, buffId, StringComparison.OrdinalIgnoreCase);
         _activeSequenceBuffId = buffId;
         _activeSequenceLastAttemptAt = now;
+        _sequenceLastAttemptAtByBuffId[buffId] = now;
         _castSequenceStallSince = double.NegativeInfinity;
 
         int nextTotal = _sequenceTotalAttemptsByBuffId.TryGetValue(buffId, out int existing) ? existing + 1 : 1;
@@ -176,6 +180,7 @@ public sealed class BuffQueueEngine
         }
 
         double attemptStartedAt = _activeSequenceLastAttemptAt;
+        _sequenceLastAttemptAtByBuffId.Remove(buffId);
         ClearActiveSequenceTarget();
 
         if (alreadyLanded)
@@ -336,45 +341,12 @@ public sealed class BuffQueueEngine
                 return false;
         }
 
-        // If we are actively retrying Buff X awaiting DH confirmation, keep holding Buff X until confirmed or capped.
-        if (!string.IsNullOrWhiteSpace(_activeSequenceBuffId))
-        {
-            QueuedBuffItem? heldItem = FindQueuedItemById(_lastSnapshot.Queue, _activeSequenceBuffId, _castSequenceCategory, _lastSnapshot.PreFightArmed, _castSequenceRespectUnifiedScope, settings);
-            if (heldItem is null)
-            {
-                ClearActiveSequenceTarget();
-            }
-            else if (heldItem.IsActionableNow && heldItem.Status.Readiness == CastReadinessKind.Ready)
-            {
-                _castSequenceStallSince = double.NegativeInfinity;
-                double elapsed = t - _activeSequenceLastAttemptAt;
-                if (elapsed < retryInterval)
-                    return false;
-
-                int totalAttempts = _sequenceTotalAttemptsByBuffId.TryGetValue(heldItem.Status.Definition.Id, out int cnt) ? cnt : _activeSequenceAttemptCount;
-                if (totalAttempts >= maxRetries)
-                {
-                    _skippedBuffIds.Add(heldItem.Status.Definition.Id);
-                    _lastSequenceNote = string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"Skipped {heldItem.Status.Definition.DisplayName} (unconfirmed after {maxRetries} tries)");
-                    ClearActiveSequenceTarget();
-                }
-                else
-                {
-                    nextToCast = heldItem;
-                    return true;
-                }
-            }
-            else
-            {
-                // Held buff became PendingCast, OnCooldown, NoCharges, LowSP, etc.
-                ClearActiveSequenceTarget();
-            }
-        }
-
+        // Re-check what is most urgent right now in priority order (0..N-1):
+        // never lock onto a lower-priority buff if a higher-priority buff just became Missing/Expiring & Ready,
+        // while enforcing per-buff retryInterval spacing and MaxRetriesPerBuff cap.
         int totalInScope = 0;
         int pendingInScope = 0;
+        bool waitingOnTopReadyRetry = false;
         QueuedBuffItem? firstReady = null;
         QueuedBuffItem? firstBlocked = null;
 
@@ -395,18 +367,44 @@ public sealed class BuffQueueEngine
 
             if (item.IsActionableNow && item.Status.Readiness == CastReadinessKind.Ready)
             {
-                int prevAttempts = _sequenceTotalAttemptsByBuffId.TryGetValue(item.Status.Definition.Id, out int a) ? a : 0;
+                string buffId = item.Status.Definition.Id;
+                int prevAttempts = _sequenceTotalAttemptsByBuffId.TryGetValue(buffId, out int a) ? a : 0;
+                bool hasLastAttempt = _sequenceLastAttemptAtByBuffId.TryGetValue(buffId, out double lastAttemptAt);
+                double sinceLast = hasLastAttempt ? (t - lastAttemptAt) : double.PositiveInfinity;
+
                 if (prevAttempts >= maxRetries)
                 {
-                    _skippedBuffIds.Add(item.Status.Definition.Id);
+                    if (sinceLast < retryInterval)
+                    {
+                        totalInScope++;
+                        if (firstReady is null)
+                            waitingOnTopReadyRetry = true;
+                        continue;
+                    }
+
+                    _skippedBuffIds.Add(buffId);
                     _lastSequenceNote = string.Create(
                         CultureInfo.InvariantCulture,
                         $"Skipped {item.Status.Definition.DisplayName} (unconfirmed after {maxRetries} tries)");
+                    if (string.Equals(_activeSequenceBuffId, buffId, StringComparison.OrdinalIgnoreCase))
+                        ClearActiveSequenceTarget();
                     continue;
                 }
 
                 totalInScope++;
-                firstReady ??= item;
+                if (firstReady is null && !waitingOnTopReadyRetry)
+                {
+                    if (sinceLast < retryInterval)
+                    {
+                        // The single most urgent Ready buff right now was just attempted within retryInterval;
+                        // wait for DH confirmation/retry spacing rather than jumping to a lower-priority buff.
+                        waitingOnTopReadyRetry = true;
+                    }
+                    else
+                    {
+                        firstReady = item;
+                    }
+                }
                 continue;
             }
 
@@ -442,7 +440,7 @@ public sealed class BuffQueueEngine
             return true;
         }
 
-        if (pendingInScope > 0)
+        if (waitingOnTopReadyRetry || pendingInScope > 0)
         {
             _castSequenceStallSince = double.NegativeInfinity;
             return false;
@@ -464,26 +462,6 @@ public sealed class BuffQueueEngine
         }
 
         return false;
-    }
-
-    private static QueuedBuffItem? FindQueuedItemById(
-        QueuedBuffItem[] queue,
-        string buffId,
-        BuffCategory? filter,
-        bool preFightArmed,
-        bool respectUnifiedScope,
-        Settings settings)
-    {
-        for (int i = 0; i < queue.Length; i++)
-        {
-            var item = queue[i];
-            if (string.Equals(item.Status.Definition.Id, buffId, StringComparison.OrdinalIgnoreCase)
-                && MatchesCastSequenceFilter(item.Status.Definition.Category, filter, preFightArmed, respectUnifiedScope, settings))
-            {
-                return item;
-            }
-        }
-        return null;
     }
 
     public void ArmPreFight(double now, double windowSeconds)
@@ -552,10 +530,6 @@ public sealed class BuffQueueEngine
             if (definition.CooldownOverrideSeconds > 0.0)
             {
                 cooldowns.RecordLocalCooldown(definition.Hotbar, definition.Slot, resolvedDid, definition.CooldownOverrideSeconds, now);
-            }
-            else if (meta is { KnownCooldownSeconds: > 0.0 })
-            {
-                cooldowns.RecordSpeculativeCooldown(buffId, definition.Hotbar, definition.Slot, resolvedDid, meta.KnownCooldownSeconds, now);
             }
         }
     }
@@ -1144,6 +1118,7 @@ public sealed class BuffQueueEngine
             : string.Create(CultureInfo.InvariantCulture, $"Expiring ({TabularMetrics.FormatRemainingCompact(status.RemainingSeconds, status.IsPermanent)})"),
         CastReadinessKind.PendingCast => string.Create(CultureInfo.InvariantCulture, $"Casting ({status.PendingCastRemainingSeconds:0.0}s)"),
         CastReadinessKind.OnCooldown => string.Create(CultureInfo.InvariantCulture, $"Cooldown ({status.CooldownRemainingSeconds:0.0}s)"),
+        CastReadinessKind.CooldownUnreadable => "Cooldown unreadable",
         CastReadinessKind.NoCharges => "No charges",
         CastReadinessKind.LowSpellPoints => "Low SP",
         CastReadinessKind.Snoozed => string.Create(CultureInfo.InvariantCulture, $"Snoozed ({status.SnoozeRemainingSeconds:0.0}s)"),

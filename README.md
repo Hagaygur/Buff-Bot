@@ -69,7 +69,7 @@ Buff Bot reads DDO's live player state every poll cycle:
 - **Spell & Action Global Cooldown timers**: `0x10001DCE` (`SpellGlobalCooldownTimerPropId`) and `0x10001DCF` (`ActionGlobalCooldownTimerPropId`).
 - **Casting & Action Stages**: `Spell_CastStage` (`0x10000B7B`) and `Action_CurrentEffectStage` (`0x10001A79`).
 - **Progress Bars**: `OnProgressStart` and `OnProgressStop` events (with a 10-second safety cap).
-- **Local Pacing Floors**: Combines live server state with `GlobalCooldownFloorSeconds` (`1.0s` default) and `CastAnimationDelaySeconds` (`1.25s` default; tune to `~0.65s` for Quickened builds, `~1.25s` for standard casts, or `~1.8s` for scrolls/wands — plus optional per-buff overrides).
+- **Optional Local Pacing Floors**: Driven directly by DDO's live server cooldown timers (`Timer1`/`Timer2`/`Timer3`), casting stages, and progress bars with `GlobalCooldownFloorSeconds` (`0.0s` default) and `CastAnimationDelaySeconds` (`0.0s` default; tune manually if desired, plus optional per-buff overrides).
 
 ### 2. `0.5s` Retry-Until-Dungeon-Helper-Confirms
 During `Cast All` / `Cast Category`, Buff Bot never assumes a hotbar click succeeded on the first try if your previous animation was still finishing:
@@ -173,8 +173,9 @@ Per-character settings are saved atomically under `characters/<server>_<characte
 | `CastNextPreFightHotkey` | `HotkeyBinding` | `None` | Primary **Pre-Fight (Combat Prep)** hotkey (arms Pre-Fight; sequential when `SingleButtonCastAll` is `true`, or 1 buff when `false`) |
 | `SnoozeCurrentHotkey` | `HotkeyBinding` | `None` | Hotkey to snooze the current primary queued buff |
 | `TogglePluginHotkey` | `HotkeyBinding` | `None` | Hotkey to enable or pause Buff Bot |
-| `GlobalCooldownFloorSeconds` | `double` | `1.0` | Minimum local GCD floor (seconds, `0.0`–`3.0`) combined with live server GCD timers |
-| `CastAnimationDelaySeconds` | `double` | `1.25` | Global cast animation pacing delay (seconds, `0.0`–`4.0`; e.g., `~0.65s` Quickened, `~1.25s` standard, `~1.8s` scrolls) |
+| `GlobalCooldownFloorSeconds` | `double` | `0.0` | Optional local GCD floor (seconds, `0.0`–`3.0`) combined with live server GCD timers (`0.0` lets DDO's server timers govern readiness directly) |
+| `CastAnimationDelaySeconds` | `double` | `0.0` | Optional global cast animation pacing delay (seconds, `0.0`–`4.0`; `0.0` relies on DDO's server cast stages & timers, plus optional per-buff overrides) |
+| `CooldownTimingSchemaVersion` | `int` | `2` | Internal one-time settings migration version (migrates legacy `1.0`/`1.25` default pacing floors to `0.0` while preserving custom user values) |
 | `CastRetryIntervalSeconds` | `double` | `0.5` | Retry cadence (seconds, `0.25`–`2.0`) for **Cast All** until DH confirms the buff was clicked/started/landed |
 | `MaxRetriesPerBuff` | `int` | `10` | Maximum retry attempts (`2`–`30`; default `10` = `5.0s` cap at `0.5s`) before skipping an unresponsive buff in **Cast All** |
 | `RespectGlobalCooldownOnSingleCast` | `bool` | `true` | Block single-tap `Cast Next` presses while DDO's GCD or casting animation is active |

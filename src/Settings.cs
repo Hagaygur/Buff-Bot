@@ -21,10 +21,11 @@ public sealed class Settings
     public const double DefaultPendingCastGraceSeconds = 2.2;
     public const double DefaultPreFightWindowSeconds = 30.0;
     public const double DefaultSnoozeSeconds = 60.0;
-    public const double DefaultGlobalCooldownFloorSeconds = 1.0;
-    public const double DefaultCastAnimationDelaySeconds = 1.25;
+    public const double DefaultGlobalCooldownFloorSeconds = 0.0;
+    public const double DefaultCastAnimationDelaySeconds = 0.0;
     public const double DefaultCastRetryIntervalSeconds = 0.5;
     public const int DefaultMaxRetriesPerBuff = 10;
+    public const int CurrentCooldownTimingSchemaVersion = 2;
 
     public static readonly HotkeyBinding DefaultCastNextUnifiedHotkey = new(0x42, true, true, false); // Ctrl+Shift+B
 
@@ -61,6 +62,7 @@ public sealed class Settings
 
     public double GlobalCooldownFloorSeconds { get; set; } = DefaultGlobalCooldownFloorSeconds;
     public double CastAnimationDelaySeconds { get; set; } = DefaultCastAnimationDelaySeconds;
+    public int CooldownTimingSchemaVersion { get; set; } = CurrentCooldownTimingSchemaVersion;
     public double CastRetryIntervalSeconds { get; set; } = DefaultCastRetryIntervalSeconds;
     public int MaxRetriesPerBuff { get; set; } = DefaultMaxRetriesPerBuff;
     public bool RespectGlobalCooldownOnSingleCast { get; set; } = true;
@@ -109,6 +111,7 @@ public sealed class Settings
             TogglePluginHotkey = NormalizeHotkey(TogglePluginHotkey),
             GlobalCooldownFloorSeconds = GlobalCooldownFloorSeconds,
             CastAnimationDelaySeconds = CastAnimationDelaySeconds,
+            CooldownTimingSchemaVersion = CooldownTimingSchemaVersion,
             CastRetryIntervalSeconds = CastRetryIntervalSeconds,
             MaxRetriesPerBuff = MaxRetriesPerBuff,
             RespectGlobalCooldownOnSingleCast = RespectGlobalCooldownOnSingleCast,
@@ -355,9 +358,35 @@ public sealed class SettingsStore
         try
         {
             string raw = File.ReadAllText(targetPath, Encoding.UTF8);
-            var settings = JsonSerializer.Deserialize<Settings>(raw, Json);
+            using var doc = JsonDocument.Parse(raw);
+            bool hasSchemaVersion = false;
+            if (doc.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var prop in doc.RootElement.EnumerateObject())
+                {
+                    if (prop.Name.Equals(nameof(Settings.CooldownTimingSchemaVersion), StringComparison.OrdinalIgnoreCase))
+                    {
+                        hasSchemaVersion = true;
+                        break;
+                    }
+                }
+            }
+
+            var settings = doc.Deserialize<Settings>(Json);
             if (settings is not null)
             {
+                if (!hasSchemaVersion)
+                    settings.CooldownTimingSchemaVersion = 0;
+
+                if (settings.CooldownTimingSchemaVersion < Settings.CurrentCooldownTimingSchemaVersion)
+                {
+                    if (Math.Abs(settings.GlobalCooldownFloorSeconds - 1.0) < 0.001)
+                        settings.GlobalCooldownFloorSeconds = Settings.DefaultGlobalCooldownFloorSeconds;
+                    if (Math.Abs(settings.CastAnimationDelaySeconds - 1.25) < 0.001)
+                        settings.CastAnimationDelaySeconds = Settings.DefaultCastAnimationDelaySeconds;
+                    settings.CooldownTimingSchemaVersion = Settings.CurrentCooldownTimingSchemaVersion;
+                }
+
                 settings.Validate();
                 return settings;
             }

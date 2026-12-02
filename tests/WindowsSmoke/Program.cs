@@ -152,10 +152,14 @@ internal static class Program
 
         ApplySettingsAction(engine, settingsType, s =>
         {
+            AssertTrue(Math.Abs(GetProp<double>(s, "GlobalCooldownFloorSeconds")) < 1e-9, "v1.1.2 DefaultGlobalCooldownFloorSeconds == 0.0");
+            AssertTrue(Math.Abs(GetProp<double>(s, "CastAnimationDelaySeconds")) < 1e-9, "v1.1.2 DefaultCastAnimationDelaySeconds == 0.0");
             SetProp(s, "Buffs", buffsArray);
             SetProp(s, "SuppressInTown", true);
             SetProp(s, "SuppressWhileDead", true);
             SetProp(s, "AutoHideWhenAllActive", true);
+            SetProp(s, "CastAnimationDelaySeconds", 1.25);
+            SetProp(s, "GlobalCooldownFloorSeconds", 1.0);
         });
 
         // 4. Multi-buff queue ordering
@@ -207,6 +211,7 @@ internal static class Program
         // 6. Pre-Fight arming & disarming
         RunTest("Pre-Fight arming includes PreFight buffs ahead of Optional", () =>
         {
+            SetProp(engine, "ClockOffsetSeconds", 105.0);
             string armMsg = (string)InvokeMethod(plugin, "ExecuteCommand", "/bb prep", (double?)105.0)!;
             AssertTrue(armMsg.Contains("Pre-Fight armed", StringComparison.OrdinalIgnoreCase), "Arm response text");
 
@@ -284,6 +289,7 @@ internal static class Program
         // 8. 0 px overlay layout stability across 11 countdown ticks (12.0 -> 0.1)
         RunTest("Overlay layout maintains 0.000 px stability across 11 countdown ticks (12.0 -> 0.1)", () =>
         {
+            SetProp(engine, "ClockOffsetSeconds", 110.0);
             double[] ticks = [12.0, 10.8, 9.6, 8.4, 7.2, 6.0, 4.8, 3.6, 2.4, 1.2, 0.1];
             int? baselineW = null;
             int? baselineH = null;
@@ -329,6 +335,7 @@ internal static class Program
         // 8b. RadialRing layout 0.000 px stability + calm ambient closest-to-refresh visibility
         RunTest("RadialRing layout maintains 0.000 px stability across 11 countdown ticks and supports calm ambient closest-to-refresh", () =>
         {
+            SetProp(engine, "ClockOffsetSeconds", 115.0);
             _ = InvokeMethod(plugin, "ExecuteCommand", "/bb hud radial", (double?)115.0);
             _ = InvokeMethod(plugin, "ExecuteCommand", "/bb hud autohide off", (double?)115.0);
 
@@ -391,6 +398,7 @@ internal static class Program
         // 9. Suppression (InTown, Dead) and AutoHideWhenAllActive
         RunTest("SuppressInTown, SuppressWhileDead, and AutoHideWhenAllActive hide HUD cleanly", () =>
         {
+            SetProp(engine, "ClockOffsetSeconds", 120.0);
             host.InTownFlag = true;
             object townSnap = InvokeMethod(engine, "PollOnce", (double?)120.0)!;
             AssertTrue(GetProp<bool>(townSnap, "SuppressActive"), "SuppressActive in town");
@@ -1051,6 +1059,9 @@ internal static class Program
         private readonly Type _lifeStateType;
 
         private readonly Dictionary<int, object> _activeEffects = new();
+        private readonly List<Func<object?, Task>> _effectExpressHandlers = new();
+        private readonly List<Func<object?, Task>> _effectSuppressHandlers = new();
+        private readonly List<Func<object?, Task>> _effectDurationHandlers = new();
         private readonly List<Func<object?, Task>> _keyDownHandlers = new();
         private readonly List<Func<object?, Task>> _keyUpHandlers = new();
         private readonly List<Func<object?, Task>> _hotbarUsageHandlers = new();
@@ -1082,6 +1093,11 @@ internal static class Program
             _hotKeyArgsType = sdkAsm.GetType("VoK.Sdk.Events.HotKeyEventArgs", throwOnError: true)!;
             _inputActionsType = sdkAsm.GetType("VoK.Sdk.Ddo.Enums.InputActions", throwOnError: true)!;
             _lifeStateType = sdkAsm.GetType("VoK.Sdk.Ddo.Enums.LifeState", throwOnError: true)!;
+
+            // Immutable .dat weenie metadata (loaded once & cached just like real client_gamelogic.dat)
+            WeenieCooldownTimer1[0x70000003u] = 0x10009991u;
+            WeenieSpellMetamagicFlags[0x70000003u] = 0xB1UL;
+            WeenieSpellMetamagicFlags[0x70000004u] = 0x10UL;
 
             object keymap = CreateProxy(sdkAsm.GetType("VoK.Sdk.Common.IKeymap", throwOnError: true)!, HandleKeymap);
             object eventProvider = CreateProxy(sdkAsm.GetType("VoK.Sdk.Ddo.IDdoEventProvider", throwOnError: true)!, HandleEventProvider);
@@ -1142,9 +1158,30 @@ internal static class Program
                 });
 
             _activeEffects[effectId] = eff;
+
+            // Emit OnEffectExpress (or OnEffectUpdateDuration) so event-driven DH4 engine receives mid-session updates with zero GetActiveEffects() polling!
+            double appTs = ServerTimestamp - Math.Max(0.0, durationSeconds - remainingSeconds);
+            object expressProxy = CreateProxy(
+                _sdkAsm.GetType("VoK.Sdk.Ddo.IEffectExpress", throwOnError: true)!,
+                (m, _) => m.Name switch
+                {
+                    "get_EffectId" => (int?)effectId,
+                    "get_EffectDid" => effectDid,
+                    "get_Duration" => (float?)durationSeconds,
+                    "get_ApplicationTimestamp" => (double?)appTs,
+                    "get_Properties" => propList,
+                    _ => GetDefaultValue(m.ReturnType)
+                });
+            foreach (var h in _effectExpressHandlers)
+                h(expressProxy).GetAwaiter().GetResult();
         }
 
-        public void RemoveActiveEffect(int effectId) => _activeEffects.Remove(effectId);
+        public void RemoveActiveEffect(int effectId)
+        {
+            _activeEffects.Remove(effectId);
+            foreach (var h in _effectSuppressHandlers)
+                h(effectId).GetAwaiter().GetResult();
+        }
 
         public void FireKeyDown(int vk, bool ctrl, bool shift, bool alt, bool win, bool keyUp)
         {
@@ -1264,6 +1301,12 @@ internal static class Program
 
         private object? HandleEventProvider(MethodInfo method, object?[] args)
         {
+            if (method.Name == "get_OnEffectExpress")
+                return CreateEventRegistrar(method.ReturnType, _effectExpressHandlers);
+            if (method.Name == "get_OnEffectSuppress")
+                return CreateEventRegistrar(method.ReturnType, _effectSuppressHandlers);
+            if (method.Name == "get_OnEffectUpdateDuration")
+                return CreateEventRegistrar(method.ReturnType, _effectDurationHandlers);
             if (method.Name == "get_KeyDown")
                 return CreateEventRegistrar(method.ReturnType, _keyDownHandlers);
             if (method.Name == "get_KeyUp")
@@ -1310,7 +1353,8 @@ internal static class Program
             bool isGuild = WeenieGuildBuffDids.Contains(did);
             bool hasTimer = WeenieCooldownTimer1.TryGetValue(did, out uint timerId);
             bool hasMetaFlags = WeenieSpellMetamagicFlags.TryGetValue(did, out ulong metaFlags);
-            if (!isGuild && !hasTimer && !hasMetaFlags)
+            bool isKnownHotbarSpell = did is >= 0x70000001u and <= 0x70000004u;
+            if (!isGuild && !hasTimer && !hasMetaFlags && !isKnownHotbarSpell)
                 return null;
 
             return CreateProxy(

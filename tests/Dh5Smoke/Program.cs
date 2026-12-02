@@ -918,6 +918,14 @@ internal static class Program
         buffArr.SetValue(MakeBuff("displacement", "Displacement", 0, 1, 2, 0u), 1); // Essential, Bar 1 Slot 2
         buffArr.SetValue(MakeBuff("haste", "Haste", 1, 0, 0, hasteActionDid), 2); // Optional, Direct Action
         buffArr.SetValue(MakeBuff("tensers", "Tenser's Transformation", 2, 0, 0, prepActionDid), 3); // PreFight, Direct Action
+        // Verify v1.1.2 defaults: GlobalCooldownFloorSeconds == 0.0 and CastAnimationDelaySeconds == 0.0
+        Assert(Math.Abs((double)settingsType.GetProperty("GlobalCooldownFloorSeconds")!.GetValue(s0)!) < 1e-9,
+            "v1.1.2 DefaultGlobalCooldownFloorSeconds must be 0.0");
+        Assert(Math.Abs((double)settingsType.GetProperty("CastAnimationDelaySeconds")!.GetValue(s0)!) < 1e-9,
+            "v1.1.2 DefaultCastAnimationDelaySeconds must be 0.0");
+        // Set explicit animation/GCD floor for Section F single-tap gate check (then reset after)
+        settingsType.GetProperty("CastAnimationDelaySeconds")!.SetValue(s0, 1.25);
+        settingsType.GetProperty("GlobalCooldownFloorSeconds")!.SetValue(s0, 1.0);
         settingsType.GetProperty("Buffs")!.SetValue(s0, buffArr);
         saveSettings.Invoke(engine, [s0]);
 
@@ -1026,9 +1034,12 @@ internal static class Program
         // --- H. PreFight Silent When Unarmed & Active When Armed ---
         clockOffsetProp.SetValue(engine, 6.0);
         mock.ActiveEffects.Clear();
-        mock.ActiveEffects[101] = new MockActiveEffect { EffectId = 101, EffectDid = 0x55000001, Name = "Death Ward", Expiration = DateTime.UtcNow.AddMinutes(5) };
-        mock.ActiveEffects[102] = new MockActiveEffect { EffectId = 102, EffectDid = 0x55000002, Name = "Displacement", Expiration = DateTime.UtcNow.AddMinutes(3) };
-        mock.ActiveEffects[103] = new MockActiveEffect { EffectId = 103, EffectDid = 0x55000003, Name = "Haste", Expiration = DateTime.UtcNow.AddMinutes(2) };
+        mock.ActiveEffects[101] = new MockActiveEffect { EffectId = 101, EffectDid = 0x55000001, Name = "Death Ward", Duration = 300f, Expiration = DateTime.UtcNow.AddMinutes(5) };
+        mock.ActiveEffects[102] = new MockActiveEffect { EffectId = 102, EffectDid = 0x55000002, Name = "Displacement", Duration = 180f, Expiration = DateTime.UtcNow.AddMinutes(3) };
+        mock.ActiveEffects[103] = new MockActiveEffect { EffectId = 103, EffectDid = 0x55000003, Name = "Haste", Duration = 120f, Expiration = DateTime.UtcNow.AddMinutes(2) };
+        await mock.RaiseEffectExpressAsync(101, 0x55000001, 300f, "Death Ward");
+        await mock.RaiseEffectExpressAsync(102, 0x55000002, 180f, "Displacement");
+        await mock.RaiseEffectExpressAsync(103, 0x55000003, 120f, "Haste");
         await (Task)tickOnce.Invoke(engine, null)!;
 
         object snapUnarmedDefault = getHud.Invoke(engine, null)!;
@@ -1083,6 +1094,7 @@ internal static class Program
         };
         mock.ActiveEffects[201] = new MockActiveEffect { EffectId = 201, EffectDid = guildEffectDid, Name = "Chronoscope", IsGuildBuff = true, Expiration = DateTime.UtcNow.AddMinutes(60) };
         mock.ActiveEffects[205] = new MockActiveEffect { EffectId = 205, EffectDid = debuffEffectDid, Name = "", Expiration = DateTime.UtcNow.AddSeconds(30) };
+        await mock.RaiseEffectExpressAsync(205, debuffEffectDid, 30f);
         await (Task)tickOnce.Invoke(engine, null)!;
 
         Array activeCandidates = (Array)scanActive.Invoke(engine, null)!;
@@ -1111,14 +1123,19 @@ internal static class Program
             EffectIsHarmful = true
         };
         mock.ActiveEffects.Remove(101); // Remove real Death Ward
+        await mock.RaiseEffectSuppressAsync(101);
         mock.ActiveEffects[206] = new MockActiveEffect { EffectId = 206, EffectDid = harmfulFakeDwDid, Name = "", Expiration = DateTime.UtcNow.AddSeconds(30) };
+        await mock.RaiseEffectExpressAsync(206, harmfulFakeDwDid, 30f);
         await (Task)tickOnce.Invoke(engine, null)!;
         object snapWithHarmfulDw = getHud.Invoke(engine, null)!;
         Assert(GetQueueItemById(snapWithHarmfulDw, "death-ward") is not null,
             "0x10000A49 Effect_IsHarmful==1 debuff must NOT satisfy watched Death Ward buff");
         mock.ActiveEffects.Remove(205);
         mock.ActiveEffects.Remove(206);
+        await mock.RaiseEffectSuppressAsync(205);
+        await mock.RaiseEffectSuppressAsync(206);
         mock.ActiveEffects[101] = new MockActiveEffect { EffectId = 101, EffectDid = 0x55000001, Name = "Death Ward", Expiration = DateTime.UtcNow.AddMinutes(5) };
+        await mock.RaiseEffectExpressAsync(101, 0x55000001, 300f, "Death Ward");
         await (Task)tickOnce.Invoke(engine, null)!;
         Pass("On-cast EffectDid learning, OnEffectDialog SpellDid capture, guild buff 0x1000B046, and 0x10000A49 Effect_IsHarmful filtering");
 
@@ -1229,6 +1246,8 @@ internal static class Program
         // --- K. Win+Key Rejection, HotkeyCaptureActive Suppression & Rising-Edge Hotkey Dispatch (Linux-safe 8-arg ctor!) ---
         mock.ActiveEffects.Remove(101); // Death Ward missing again
         mock.ActiveEffects.Remove(102); // Displacement missing again
+        await mock.RaiseEffectSuppressAsync(101);
+        await mock.RaiseEffectSuppressAsync(102);
         clockOffsetProp.SetValue(engine, 12.0);
         await (Task)tickOnce.Invoke(engine, null)!;
         mock.HotbarInvokes.Clear();
@@ -1322,6 +1341,11 @@ internal static class Program
         saveSettings.Invoke(engine, [sCastAll]);
 
         mock.ActiveEffects.Clear();
+        await mock.RaiseEffectSuppressAsync(101);
+        await mock.RaiseEffectSuppressAsync(102);
+        await mock.RaiseEffectSuppressAsync(103);
+        await mock.RaiseEffectSuppressAsync(201);
+        await mock.RaiseEffectSuppressAsync(202);
         clockOffsetProp.SetValue(engine, 30.0);
 
         // Progress bar blocks while active and auto-clears at 10.0s safety cap (missed OnProgressStop)
@@ -1395,7 +1419,7 @@ internal static class Program
         Assert(getHud.Invoke(engine, null)!.GetType().GetProperty("CastSequence")!.GetValue(getHud.Invoke(engine, null)!) is not null,
             "Duplicate OnHotbarUsage echo within 0.50s must NOT self-cancel CastSequence");
         mock.ActiveEffects[101] = new MockActiveEffect { EffectId = 101, EffectDid = 0x55000001, Name = "Death Ward", Expiration = DateTime.UtcNow.AddMinutes(5) };
-        await mock.RaiseEffectExpressAsync(101, 0x55000001, 300f);
+        await mock.RaiseEffectExpressAsync(101, 0x55000001, 300f, "Death Ward");
 
         // At +1.60s (inside 1.0s post-confirm animation delay): waits before Buff #2!
         clockOffsetProp.SetValue(engine, 61.60);
@@ -1407,26 +1431,13 @@ internal static class Program
         await (Task)tickOnce.Invoke(engine, null)!;
         Assert(mock.HotbarInvokes.Count == 4 && mock.HotbarInvokes[3].Slot == 1u, "Advances cleanly to Buff #2 (Displacement) after Buff #1 confirmed & animation cleared");
 
-        // Hard-stop #1: RunningForward = true aborts immediately with 0 subsequent casts!
-        mock.RunningForward = true;
+        // Hard-stop #1 (v1.1.2 safe managed event): OnUserInput outside guard window aborts immediately with 0 native movement getter calls!
         clockOffsetProp.SetValue(engine, 62.80);
-        await (Task)tickOnce.Invoke(engine, null)!;
+        await mock.RaiseUserInputAsync(100u, timestamp: 10UL);
         Assert(getHud.Invoke(engine, null)!.GetType().GetProperty("CastSequence")!.GetValue(getHud.Invoke(engine, null)!) is null,
-            "RunningForward=true hard-stops CastAll immediately");
-        Assert(mock.HotbarInvokes.Count == 4, "0 casts dispatched after RunningForward hard-stop");
-        mock.RunningForward = false;
-
-        // Hard-stop #1b: IsHeldAttack() = true aborts immediately with 0 subsequent casts!
-        clockOffsetProp.SetValue(engine, 63.5);
-        await mock.InvokeChatCommandAsync("bb", "castall");
-        int countBeforeAttack = mock.HotbarInvokes.Count;
-        mock.HeldAttack = true;
-        clockOffsetProp.SetValue(engine, 64.1);
+            "OnUserInput outside guard window hard-stops CastAll immediately");
         await (Task)tickOnce.Invoke(engine, null)!;
-        Assert(getHud.Invoke(engine, null)!.GetType().GetProperty("CastSequence")!.GetValue(getHud.Invoke(engine, null)!) is null,
-            "IsHeldAttack()=true hard-stops CastAll immediately");
-        Assert(mock.HotbarInvokes.Count == countBeforeAttack, "0 casts dispatched after IsHeldAttack hard-stop");
-        mock.HeldAttack = false;
+        Assert(mock.HotbarInvokes.Count == 4, "0 casts dispatched after OnUserInput hard-stop");
 
         // Hard-stop #2: Unsolicited OnHotbarUsage on another slot aborts immediately!
         clockOffsetProp.SetValue(engine, 65.0);
@@ -1526,6 +1537,8 @@ internal static class Program
         mock.CharacterFeatDids.Clear();
         mock.SetHotbarShortcutCalls.Clear();
         mock.ActiveEffects.Clear();
+        await mock.RaiseEffectSuppressAsync(101);
+        await mock.RaiseHotbarChangeAsync(0u, 2u);
         clockOffsetProp.SetValue(engine, 80.0);
         await (Task)tickOnce.Invoke(engine, null)!;
 
@@ -1620,6 +1633,7 @@ internal static class Program
         // AddOrUpdateBuff from hotbar slot with MetamagicsOn & 0x0001 initializes ExtendMode = AlwaysOn
         mock.HotbarSlots.Single(s => s.Bar == 0u && s.Slot == 2u).MetamagicsOn = 0x0011;
         mock.HotbarSlots.Single(s => s.Bar == 0u && s.Slot == 2u).MetamagicsOff = 0x0000;
+        await mock.RaiseHotbarChangeAsync(0u, 2u);
         clockOffsetProp.SetValue(engine, 95.0);
         await (Task)tickOnce.Invoke(engine, null)!;
         addOrUpdateBuff.Invoke(engine, [MakeBuff("haste-imported", "Haste Imported", 1, 1, 3, 0u, extendMode: 0)]);
@@ -1672,6 +1686,7 @@ internal static class Program
         foreach (double rem in new[] { 3599.0, 600.0, 59.9, 28.0, 12.0, 0.1 })
         {
             mock.ActiveEffects[101] = new MockActiveEffect { EffectId = 101, EffectDid = 0x55000001, Name = "Death Ward", Duration = 3600f, Expiration = DateTime.UtcNow.AddSeconds(rem) };
+            await mock.RaiseEffectExpressAsync(101, 0x55000001, (float)rem, "Death Ward");
             await (Task)tickOnce.Invoke(engine, null)!;
             object rf = computeFrame.Invoke(null, [getHud.Invoke(engine, null)!, radialSettingsSnap, false, false, 8.4, 4.6])!;
             Assert(rf.GetType().GetProperty("Style")!.GetValue(rf)!.ToString() == "RadialRing", "Computed frame Style must be RadialRing");
@@ -1835,12 +1850,12 @@ internal static class Program
         public string EntityName = "";
         public string FallbackCharacterName = "Ori";
         public bool InTown;
-        public bool RunningForward;
-        public bool HeldAttack;
         public int LifeState = 4;
         public int SelfSpellPoints = 1000;
         public double ServerTimestamp = 1000.0;
         public bool FailTargetedHotbarForSlot0;
+        public int GetActiveEffectsCallCount;
+        public int GetHotbarMapCallCount;
 
         // Wave 1 concurrency barrier
         public bool EnableWave1Barrier;
@@ -1870,8 +1885,10 @@ internal static class Program
         private readonly List<Delegate> _effectExpressHandlers = new();
         private readonly List<Delegate> _effectSuppressHandlers = new();
         private readonly List<Delegate> _effectDurationHandlers = new();
+        private readonly List<Delegate> _effectAblativeHandlers = new();
         private readonly List<Delegate> _effectDialogHandlers = new();
         private readonly List<Delegate> _hotbarUsageHandlers = new();
+        private readonly List<Delegate> _hotbarChangeHandlers = new();
         private readonly List<Delegate> _keyDownHandlers = new();
         private readonly List<Delegate> _keyUpHandlers = new();
         private readonly List<Delegate> _loginHandlers = new();
@@ -1880,6 +1897,7 @@ internal static class Program
         private readonly List<Delegate> _progressStopHandlers = new();
         private readonly List<Delegate> _runScriptHandlers = new();
         private readonly List<Delegate> _userInputStateHandlers = new();
+        private readonly List<Delegate> _userInputHandlers = new();
         private readonly List<Delegate> _levelupHandlers = new();
         private readonly List<Delegate> _allEnhancementsHandlers = new();
         private readonly List<Delegate> _enhancementTreeHandlers = new();
@@ -1917,8 +1935,10 @@ internal static class Program
                     return WeenieProps.TryGetValue(did, out var wp) ? CreateWeeniePropsProxy(wp) : null;
                 }
                 case "GetHotbarMap":
+                    GetHotbarMapCallCount++;
                     return CreateHotbarArray();
                 case "GetActiveEffects":
+                    GetActiveEffectsCallCount++;
                     return CreateActiveEffectsDict();
                 case "GetSpellbooks":
                     return CreateSpellbooksList();
@@ -1975,9 +1995,15 @@ internal static class Program
                     ChatMessages.Add((string)args[0]!);
                     return true;
                 case "get_RunningForward":
-                    return RunningForward;
+                case "get_WalkingForward":
+                case "get_RunningBackward":
+                case "get_WalkingBackward":
+                case "get_TurnLeft":
+                case "get_TurnRight":
+                case "get_StrafeLeft":
+                case "get_StrafeRight":
                 case "IsHeldAttack":
-                    return HeldAttack;
+                    throw new InvalidOperationException($"FORBIDDEN_NATIVE_MOVEMENT_CALL: {m.Name}");
                 default:
                     return m.ReturnType.IsValueType && m.ReturnType != typeof(void)
                         ? Activator.CreateInstance(m.ReturnType)
@@ -2021,8 +2047,10 @@ internal static class Program
             "get_OnEffectExpress" => CreateRegistrarProxy(m.ReturnType, _effectExpressHandlers),
             "get_OnEffectSuppress" => CreateRegistrarProxy(m.ReturnType, _effectSuppressHandlers),
             "get_OnEffectUpdateDuration" => CreateRegistrarProxy(m.ReturnType, _effectDurationHandlers),
+            "get_OnEffectAblativeUse" => CreateRegistrarProxy(m.ReturnType, _effectAblativeHandlers),
             "get_OnEffectDialog" => CreateRegistrarProxy(m.ReturnType, _effectDialogHandlers),
             "get_OnHotbarUsage" => CreateRegistrarProxy(m.ReturnType, _hotbarUsageHandlers),
+            "get_OnHotbarChange" => CreateRegistrarProxy(m.ReturnType, _hotbarChangeHandlers),
             "get_KeyDown" => CreateRegistrarProxy(m.ReturnType, _keyDownHandlers),
             "get_KeyUp" => CreateRegistrarProxy(m.ReturnType, _keyUpHandlers),
             "get_OnLogin" => CreateRegistrarProxy(m.ReturnType, _loginHandlers),
@@ -2031,6 +2059,7 @@ internal static class Program
             "get_OnProgressStop" => CreateRegistrarProxy(m.ReturnType, _progressStopHandlers),
             "get_OnRunScript" => CreateRegistrarProxy(m.ReturnType, _runScriptHandlers),
             "get_OnUserInputState" => CreateRegistrarProxy(m.ReturnType, _userInputStateHandlers),
+            "get_OnUserInput" => CreateRegistrarProxy(m.ReturnType, _userInputHandlers),
             "get_OnLevelup" => CreateRegistrarProxy(m.ReturnType, _levelupHandlers),
             "get_OnAllEnhancementsUpdated" => CreateRegistrarProxy(m.ReturnType, _allEnhancementsHandlers),
             "get_OnEnhancementTreeUpdated" => CreateRegistrarProxy(m.ReturnType, _enhancementTreeHandlers),
@@ -2078,6 +2107,24 @@ internal static class Program
                 await (Task)h.DynamicInvoke(inputAction, stateVal, timestamp)!;
         }
 
+        public async Task RaiseUserInputAsync(uint inputAction, ulong timestamp)
+        {
+            foreach (var h in _userInputHandlers)
+                await (Task)h.DynamicInvoke(inputAction, timestamp)!;
+        }
+
+        public async Task RaiseHotbarChangeAsync(uint bar, uint slot)
+        {
+            Type argsType = Sdk.GetType("VoK.Sdk.Ddo.HotbarChangeArgs")!;
+            ConstructorInfo? ctor = argsType.GetConstructors(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                .FirstOrDefault(c => c.GetParameters().Length == 2);
+            object args = ctor is not null
+                ? ctor.Invoke([bar, slot])
+                : System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(argsType);
+            foreach (var h in _hotbarChangeHandlers)
+                await (Task)h.DynamicInvoke(args)!;
+        }
+
         // CRITICAL LINUX CI RULE: pure-managed internal 8-arg HotKeyEventArgs ctor (ZERO FromKeys / user32 MapVirtualKey!)
         public async Task RaiseSdkKeyAsync(int vk, bool ctrl, bool shift, bool alt, bool win, bool isDown)
         {
@@ -2091,18 +2138,38 @@ internal static class Program
                 await (Task)h.DynamicInvoke(args)!;
         }
 
-        public async Task RaiseEffectExpressAsync(int effectId, int effectDid, float? duration)
+        public async Task RaiseEffectExpressAsync(int effectId, int effectDid, float? duration, string? name = null, bool isGuildBuff = false)
         {
+            Type propType = Sdk.GetType("VoK.Sdk.Properties.IProperty")!;
+            Type propListType = typeof(List<>).MakeGenericType(propType);
+            object? propsList = null;
+            if (!string.IsNullOrEmpty(name) || isGuildBuff)
+            {
+                propsList = Activator.CreateInstance(propListType)!;
+                MethodInfo addProp = propListType.GetMethod("Add")!;
+                if (!string.IsNullOrEmpty(name))
+                    addProp.Invoke(propsList, [CreateStringPropertyProxy(ActionNameStringInfoPropertyId, "Name", name)]);
+                if (isGuildBuff)
+                    addProp.Invoke(propsList, [CreateInt32PropertyProxy(EffectIsGuildBuffPropertyId, 1)]);
+            }
+
             object proxy = CreateProxy(Sdk.GetType("VoK.Sdk.Ddo.IEffectExpress")!, (m, _) => m.Name switch
             {
                 "get_EffectId" => (int?)effectId,
                 "get_EffectDid" => effectDid,
                 "get_Duration" => duration,
                 "get_CreatedDateTime" => DateTime.UtcNow,
+                "get_Properties" => propsList,
                 _ => null
             });
             foreach (var h in _effectExpressHandlers)
                 await (Task)h.DynamicInvoke(proxy)!;
+        }
+
+        public async Task RaiseEffectSuppressAsync(int effectId)
+        {
+            foreach (var h in _effectSuppressHandlers)
+                await (Task)h.DynamicInvoke(effectId)!;
         }
 
         public async Task RaiseEffectDialogAsync(int effectId, int effectDid, int effectSpellDid, float? duration)

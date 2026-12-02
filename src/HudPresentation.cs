@@ -497,9 +497,10 @@ public static class HudPresentation
 
     private static string FormatStatusBadge(BuffRuntimeStatus st) => st.State switch
     {
-        BuffStateKind.Missing => "MISS",
+        BuffStateKind.Missing => st.Readiness == CastReadinessKind.CooldownUnreadable ? "CD?" : "MISS",
         BuffStateKind.PendingCast => TabularMetrics.FormatSecondsFixed(st.PendingCastRemainingSeconds),
         BuffStateKind.Snoozed => TabularMetrics.FormatSecondsFixed(st.SnoozeRemainingSeconds),
+        BuffStateKind.Expiring when st.Readiness == CastReadinessKind.CooldownUnreadable => "CD?",
         _ => TabularMetrics.FormatRemainingCompact(st.RemainingSeconds, st.IsPermanent, st.IsPaused)
     };
 
